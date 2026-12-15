@@ -1,4 +1,6 @@
 faster-whisper
+# Faster-Whisper 1.2.1 calls av.open(metadata_errors=...), removed in PyAV 19.
+av>=11,<19
 yt-dlp[default]>=2025.11.12
 requests
 gradio>=4.0.0
