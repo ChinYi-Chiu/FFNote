@@ -29,9 +29,9 @@ class PipelineTest(unittest.TestCase):
         self.wav = self.mock("core.pipeline.convert_to_wav", "audio.wav")
         self.whisper = self.mock("core.pipeline.run_transcription", (self.segments, None))
         self.models = self.mock("core.pipeline.get_ollama_models", ["one", "two"])
-        self.correct = self.mock("core.corrector.call_ollama", None)
-        self.correct.side_effect = lambda text, **kw: {
-            "corrected_text": text.replace("向目", "項目")
+        self.correct = self.mock("core.corrector.request_corrections", None)
+        self.correct.side_effect = lambda cues, *args: {
+            key: text.replace("向目", "項目") for key, text in cues.items()
         }
         self.summary = self.mock("core.pipeline.notes", "notes")
         self.translate = self.mock("core.pipeline.translate", None)
@@ -79,11 +79,11 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(self.summary.call_count, 2)
         self.run_pipeline(prompt="改成清單")
         self.assertEqual(self.summary.call_count, 2)
-        self.assertEqual(self.correct.call_count, 3)
+        self.assertEqual(self.correct.call_count, 1)
         self.assertEqual(self.translate.call_count, 3)
         self.run_pipeline(role="電子工程師")
         self.run_pipeline(model="two")
-        self.assertEqual(self.correct.call_count, 9)
+        self.assertEqual(self.correct.call_count, 3)
         self.download.assert_called_once()
         self.wav.assert_called_once()
         self.whisper.assert_called_once()
@@ -97,7 +97,7 @@ class PipelineTest(unittest.TestCase):
         self.p.downstream(Mock(), self.warn)
         self.assertIn("第四集", self.p.text("translated"))
         self.assertEqual(self.summary.call_args.args[0][0]["text"], "第四集")
-        self.assertEqual(self.correct.call_count, 3)
+        self.assertEqual(self.correct.call_count, 1)
         self.run_pipeline()
         self.assertIn("第三集", self.p.text("corrected"))
         self.whisper.assert_called_once()
@@ -131,15 +131,59 @@ class PipelineTest(unittest.TestCase):
         self.translate.side_effect = lambda text, *args: "ok"
         self.run_pipeline()
         self.assertEqual(self.translate.call_count, 4)
-        self.assertEqual(self.correct.call_count, 3)
+        self.assertEqual(self.correct.call_count, 1)
         self.models.return_value = []
         self.run_pipeline()
         self.warn.assert_called_with(OFFLINE)
         self.assertFalse(self.p.summary)
         self.whisper.assert_called_once()
 
+    def test_batch_count_and_timeline(self):
+        self.segments[:] = [
+            {"id": i + 1, "start": i * 2, "end": i * 2 + 2, "text": f"第{i}段向目"}
+            for i in range(45)
+        ]
+        self.run_pipeline(target="")
+        self.assertEqual(self.correct.call_count, 4)
+        tracks = self.p.active
+        self.assertEqual(tracks["corrected"].times, tracks["raw"].times)
+        self.assertEqual(len(tracks["corrected"].times), 45)
+        self.assertIn("第44段項目", tracks["corrected"].read())
+
+    def test_invalid_batch_preserves_prior_work_and_notes(self):
+        self.segments.extend(
+            {"id": i + 1, "start": i * 2, "end": i * 2 + 2, "text": "測試"} for i in range(3, 15)
+        )
+        self.correct.side_effect = [
+            {str(i): "早餐店的必點項目" if i == 2 else "" for i in range(1, 13)},
+            ValueError("empty"),
+            ValueError("bad JSON"),
+        ]
+        self.run_pipeline()
+        self.assertIn("必點項目", self.p.text("corrected"))
+        self.assertEqual(self.p.active["corrected"].segments()[-1]["text"], "測試")
+        self.warn.assert_called_once()
+        self.summary.assert_called_once()
+
 
 class ClientTest(unittest.TestCase):
+    @patch("requests.post")
+    def test_gemma_empty_content_retry(self, post):
+        from core.corrector import correct_batch
+
+        post.return_value.json.side_effect = [
+            {"message": {"content": "", "thinking": "ignore"}, "done_reason": "length"},
+            {"message": {"content": '{"2":"項目","1":""}'}},
+        ]
+        warn = Mock()
+        result = correct_batch({"1": "第二集", "2": "向目"}, "gemma4:e2b", "", "", warn)
+        self.assertEqual(result, {"1": "第二集", "2": "項目"})
+        warn.assert_not_called()
+        first, second = [call.kwargs["json"] for call in post.call_args_list]
+        self.assertIs(first["think"], False)
+        self.assertEqual(first["format"]["required"], ["1", "2"])
+        self.assertEqual(second["format"], "json")
+
     @patch("requests.post")
     def test_ollama_payloads(self, post):
         from core.corrector import correct_chunk

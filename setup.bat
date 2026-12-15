@@ -115,6 +115,13 @@ if %errorlevel% neq 0 (
 
 winget install ffmpeg
 
+where deno >nul 2>&1
+if errorlevel 1 (
+    echo [INFO] Installing Deno for YouTube playback challenges...
+    winget install --id DenoLand.Deno -e
+    echo [INFO] Restart your terminal before launching FFNote.
+)
+
 echo.
 echo ========================================
 echo   [4/4] Setup Complete!

@@ -1,5 +1,5 @@
 faster-whisper
-yt-dlp
+yt-dlp[default]>=2025.11.12
 requests
 gradio>=4.0.0
 torch

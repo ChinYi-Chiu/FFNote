@@ -3,9 +3,8 @@ import json
 import re
 from typing import Any
 
-import requests
+from core.ollama import chat
 
-OLLAMA_URL = "http://localhost:11434/api/chat"
 DEFAULT_MODEL = "qwen3.5:4b"
 
 
@@ -48,6 +47,7 @@ def summarize_single_chunk(
     model_name: str = DEFAULT_MODEL,
     prompt: str = "",
     strict: bool = False,
+    address: str = "",
 ) -> dict[str, Any]:
     text = chunk.get("corrected_text", chunk.get("text", ""))
 
@@ -72,8 +72,7 @@ def summarize_single_chunk(
     }
 
     try:
-        res = requests.post(OLLAMA_URL, json=payload, timeout=300)
-        res.raise_for_status()
+        res = chat(address, payload, 300)
         content = res.json()["message"]["content"]
         cleaned_content = clean_json_string(content)
         data = json.loads(cleaned_content)
@@ -108,13 +107,14 @@ def summarize_chunks(
     model_name: str = DEFAULT_MODEL,
     prompt: str = "",
     strict: bool = False,
+    address: str = "",
 ) -> dict[str, Any]:
     chunk_notes = []
     all_points_text = []
 
     for i, chunk in enumerate(corrected_chunks):
         note = summarize_single_chunk(
-            chunk, topic=topic, model_name=model_name, prompt=prompt, strict=strict
+            chunk, topic=topic, model_name=model_name, prompt=prompt, strict=strict, address=address
         )
         chunk_notes.append(note)
 
@@ -142,8 +142,7 @@ def summarize_chunks(
     }
 
     try:
-        res = requests.post(OLLAMA_URL, json=payload, timeout=300)
-        res.raise_for_status()
+        res = chat(address, payload, 300)
         final_summary = res.json()["message"]["content"]
         if strict and not final_summary.strip():
             raise ValueError("摘要為空")

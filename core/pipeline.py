@@ -11,11 +11,12 @@ from opencc import OpenCC
 from core.chunker import build_chunks
 from core.config import OUTPUT_DIR
 from core.corrector import (
-    OLLAMA_CHAT_URL,
-    correct_chunk,
+    correct_batch,
     get_ollama_models,
+    subtitle_batches,
     validate_correction,
 )
+from core.ollama import chat
 from core.summarizer import summarize_chunks
 from core.transcriber import convert_to_wav, download_youtube_audio, run_transcription
 from core.transcript import Track
@@ -33,6 +34,7 @@ class Settings:
     role: str = "通用"
     prompt: str = ""
     target: str = ""
+    address: str = ""
 
 
 @lru_cache(maxsize=2)
@@ -44,7 +46,7 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
 
 
-def translate(text, model, target):
+def translate(text, model, target, address=""):
     payload = {
         "model": model,
         "stream": False,
@@ -60,8 +62,7 @@ def translate(text, model, target):
             },
         ],
     }
-    res = requests.post(OLLAMA_CHAT_URL, json=payload, timeout=(5, 120))
-    res.raise_for_status()
+    res = chat(address, payload, (5, 120))
     result = json.loads(res.json()["message"]["content"])["translation"]
     if not isinstance(result, str) or not result.strip():
         raise ValueError("翻譯為空")
@@ -70,7 +71,12 @@ def translate(text, model, target):
 
 def notes(segments, settings):
     result = summarize_chunks(
-        build_chunks(segments), settings.topic, settings.model, prompt=settings.prompt, strict=True
+        build_chunks(segments),
+        settings.topic,
+        settings.model,
+        prompt=settings.prompt,
+        strict=True,
+        address=settings.address,
     )
     sections = ["# 📝 全片摘要", result["final_summary"], "---\n# 🧩 分段詳細筆記"]
     for n in result["chunk_notes"]:
@@ -132,12 +138,13 @@ class Pipeline:
             self.track("raw", raw_key, segments)
         return self.tracks[raw_key]
 
-    def correct(self, raw, settings, progress):
+    def correct(self, raw, settings, progress, warn):
         key = digest(
             (
                 "correct",
                 raw.temp.parent.name,
                 raw.read(),
+                settings.address,
                 settings.model,
                 settings.topic,
                 settings.role,
@@ -145,28 +152,38 @@ class Pipeline:
         )
         if key not in self.tracks:
             segments = raw.segments()
+            batches = list(subtitle_batches(segments))
+            changes = {}
+            for i, batch in enumerate(batches):
+                progress(
+                    0.35 + 0.35 * i / len(batches),
+                    desc=f"校正第 {i + 1}/{len(batches)} 批（{len(batch)} 段）",
+                )
+                try:
+                    changes.update(
+                        correct_batch(
+                            batch,
+                            settings.model,
+                            settings.topic,
+                            settings.role,
+                            warn,
+                            settings.address,
+                        )
+                    )
+                except requests.RequestException as exc:
+                    warn(f"Ollama 校正中斷，未完成的字幕保留原文：{exc}")
+                    break
             output = []
-            for i, s in enumerate(segments):
-                progress(0.35 + 0.35 * i / len(segments), desc=f"校正 {i + 1}/{len(segments)}")
-                if not s["text"]:
-                    output.append(s)
-                    continue
-                context = "\n".join(
-                    segments[j]["text"] for j in (i - 1, i + 1) if 0 <= j < len(segments)
-                )
-                chunk = dict(s, chunk_id=i + 1, duration=s["end"] - s["start"])
-                result = correct_chunk(
-                    chunk, context, f"{settings.topic}\n角色背景：{settings.role}", settings.model
-                )
-                if result["status"] != "success":
-                    raise ValueError("Ollama 校正未成功，請檢查模型或連線。")
-                converted = converter(settings.script).convert(result["corrected_text"])
-                output.append(dict(s, text=validate_correction(s["text"], converted)))
+            convert = converter(settings.script).convert
+            for s in segments:
+                candidate = changes.get(str(s["id"]), s["text"])
+                text = validate_correction(s["text"], convert(candidate))
+                output.append(dict(s, text=text))
             self.track("corrected", key, output)
         return self.tracks[key]
 
     def run(self, source, whisper, settings, progress, warn):
-        online = settings.model in get_ollama_models()
+        online = settings.model in get_ollama_models(settings.address)
         if not online:
             warn(OFFLINE)
         raw = self.transcribe(source, whisper, settings.script, progress)
@@ -175,7 +192,7 @@ class Pipeline:
         self.diff = ""
         if online and settings.correct:
             try:
-                corrected = self.correct(raw, settings, progress)
+                corrected = self.correct(raw, settings, progress, warn)
                 self.active["corrected"] = corrected
                 self.diff = (
                     "\n".join(
@@ -197,13 +214,13 @@ class Pipeline:
         self.summary = ""
         self.dirty = False
         if online is None:
-            online = settings.model in get_ollama_models()
+            online = settings.model in get_ollama_models(settings.address)
             if not online:
                 warn(OFFLINE)
         if not online:
             return
         segments = source.segments()
-        base = (segments, settings.model)
+        base = (segments, settings.model, settings.address)
         if settings.summarize:
             key = digest((base, settings.topic, settings.prompt))
             try:
@@ -229,7 +246,7 @@ class Pipeline:
                             0.85 + 0.14 * i / len(segments), desc=f"翻譯 {i + 1}/{len(segments)}"
                         )
                         text = (
-                            translate(s["text"], settings.model, settings.target)
+                            translate(s["text"], settings.model, settings.target, settings.address)
                             if s["text"]
                             else ""
                         )

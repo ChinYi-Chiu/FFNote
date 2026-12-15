@@ -3,6 +3,7 @@ from functools import partial
 import gradio as gr
 
 from core.corrector import get_ollama_models
+from core.ollama import list_models, normalize_endpoint
 from core.pipeline import OFFLINE, Pipeline, Settings
 
 ROLES = ["通用", "電子工程師", "音樂家", "醫學講師", "軟體工程師"]
@@ -17,7 +18,11 @@ TRACKS = {"raw": "原始逐字稿", "corrected": "校正後逐字稿", "translat
 
 
 def process_pipeline(
-    url_or_file, topic, whisper_model_name, ollama_model_name, progress=gr.Progress()  # noqa: B008
+    url_or_file,
+    topic,
+    whisper_model_name,
+    ollama_model_name,
+    progress=gr.Progress(),  # noqa: B008
 ):
     """Keep the original four-output API for existing clients."""
     pipeline = Pipeline()
@@ -27,14 +32,39 @@ def process_pipeline(
     return pipeline.text("raw"), pipeline.text("corrected"), pipeline.diff, pipeline.summary
 
 
-def refresh_model(current):
-    choices = get_ollama_models()
+def refresh_model(address, current):
+    try:
+        endpoint = normalize_endpoint(address)
+        choices = list_models(endpoint)
+    except ValueError as exc:
+        return gr.update(choices=[], value=None), f"檢查失敗：{exc}", address.strip()
     value = current if current in choices else next(iter(choices), None)
-    return gr.update(choices=choices, value=value)
+    status = (
+        f"已連線至 {endpoint}，找到 {len(choices)} 個模型。"
+        if choices
+        else (f"已連線至 {endpoint}，尚未安裝模型。")
+    )
+    return gr.update(choices=choices, value=value), status, address.strip()
 
 
-def preflight(model):
-    return "" if model in get_ollama_models() else OFFLINE
+def address_changed(address):
+    if not address.strip():
+        return refresh_model("", None)
+    return gr.update(choices=[], value=None), "位址已變更，請按「檢查模型」。", None
+
+
+def checked_endpoint(address, checked):
+    if address.strip() and address.strip() != checked:
+        raise gr.Error("請先按「檢查模型」確認新位址。")
+    try:
+        return normalize_endpoint(address)
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+
+
+def preflight(model, address, checked):
+    endpoint = checked_endpoint(address, checked)
+    return "" if model in get_ollama_models(endpoint) else OFFLINE
 
 
 def save(pipeline, name, text):
@@ -59,6 +89,8 @@ def start(
     topic,
     whisper,
     model,
+    address,
+    checked,
     script,
     correct,
     summarize,
@@ -83,7 +115,15 @@ def start(
         raise gr.Error("請填寫翻譯語言。")
     prompt = custom_prompt.strip() if advanced else PROMPTS[preset_prompt]
     settings = Settings(
-        topic, model, script, correct, summarize, role, prompt, target if translate else ""
+        topic,
+        model,
+        script,
+        correct,
+        summarize,
+        role,
+        prompt,
+        target if translate else "",
+        address=checked_endpoint(address, checked),
     )
     try:
         for name, text in zip(TRACKS, (raw, corrected, translated)):
@@ -101,12 +141,15 @@ def start(
     )
 
 
-def update_notes(pipeline, corrected, translated, progress=gr.Progress()):  # noqa: B008
+def update_notes(pipeline, corrected, translated, address, progress=gr.Progress()):  # noqa: B008
     try:
         save(pipeline, "corrected", corrected)
         if not pipeline or not pipeline.dirty:
             return gr.skip(), gr.skip()
         save(pipeline, "translated", translated)
+        if normalize_endpoint(address) != pipeline.settings.address:
+            gr.Warning("已暫存修改。Ollama 位址已變更，請檢查模型並按開始以更新筆記與翻譯。")
+            return gr.skip(), gr.skip()
         pipeline.downstream(progress, gr.Warning)
         return pipeline.summary, pipeline.text("translated")
     except ValueError as exc:
@@ -159,7 +202,6 @@ def editor(name, label):
 
 # Serialize file edits and node changes, including events from different controls.
 QUEUE = {"concurrency_id": "pipeline", "concurrency_limit": 1}
-models = get_ollama_models()
 with gr.Blocks(title="FFNote") as demo:
     session = gr.State(None)
     warning = gr.Textbox(visible=False)
@@ -175,8 +217,16 @@ with gr.Blocks(title="FFNote") as demo:
                     label="Whisper 模型",
                 )
                 script = gr.Radio(["繁體中文", "簡體中文"], value="繁體中文", label="逐字稿")
-            model = gr.Dropdown(models, value=next(iter(models), None), label="Ollama 模型")
-            refresh = gr.Button("重新偵測 Ollama 模型")
+            checked = gr.State("")
+            address = gr.Textbox(
+                label="Ollama API 位址",
+                value="",
+                placeholder="http://192.168.1.10:11434",
+                info="留空使用本機。指定伺服器後，啟用的 LLM 功能會將文字傳送至該位址。",
+            )
+            refresh = gr.Button("檢查模型")
+            connection = gr.Textbox(label="Ollama 連線狀態", interactive=False)
+            model = gr.Dropdown([], value=None, label="Ollama 模型", interactive=True)
             with gr.Row():
                 correct = gr.Checkbox(True, label="校正 Corrector")
                 summarize = gr.Checkbox(True, label="總結 Summarizer")
@@ -209,9 +259,11 @@ with gr.Blocks(title="FFNote") as demo:
             file = gr.File(label="最新匯出（修改後請重新匯出）", interactive=False)
 
     boxes = [item[0] for item in editors.values()]
-    refresh.click(refresh_model, model, model)
-    demo.load(refresh_model, model, model)
-    submit.click(preflight, model, warning).then(
+    model_outputs = [model, connection, checked]
+    address.input(address_changed, address, model_outputs, show_progress="hidden")
+    refresh.click(refresh_model, [address, model], model_outputs)
+    demo.load(refresh_model, [address, model], model_outputs)
+    submit.click(preflight, [model, address, checked], warning).success(
         lambda msg: msg,
         warning,
         warning,
@@ -224,6 +276,8 @@ with gr.Blocks(title="FFNote") as demo:
             topic,
             whisper,
             model,
+            address,
+            checked,
             script,
             correct,
             summarize,
@@ -251,9 +305,11 @@ with gr.Blocks(title="FFNote") as demo:
         for button, action in ((undo, "undo"), (redo, "redo")):
             event = button.click(partial(history, name, action), [session, box], box, **QUEUE)
             if name == "corrected":
-                event.then(update_notes, [session, *boxes[1:]], [summary, boxes[2]], **QUEUE)
+                event.then(
+                    update_notes, [session, *boxes[1:], address], [summary, boxes[2]], **QUEUE
+                )
         download.click(partial(export, name), [session, box], file, **QUEUE)
-    boxes[1].blur(update_notes, [session, *boxes[1:]], [summary, boxes[2]], **QUEUE)
+    boxes[1].blur(update_notes, [session, *boxes[1:], address], [summary, boxes[2]], **QUEUE)
 
     # Hidden trigger retains the named Gradio API and its original input order.
     gr.Button(visible=False).click(

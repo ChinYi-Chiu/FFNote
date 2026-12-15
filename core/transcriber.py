@@ -8,39 +8,48 @@ import torch
 
 
 def download_youtube_audio(url: str) -> dict:
-    ydl_opts = {
-        # 擴充 Client 嘗試順序，增加備援
-        'extractor_args': {
-            'youtube': {
-                'player_client': ['android', 'ios', 'mweb', 'web']
-            }
-        },
-        # 格式選擇放寬：優先純音訊 (bestaudio/ba)，若無則選擇最佳綜合串流 (b/best)
-        'format': 'bestaudio/ba/b/best',
-        'quiet': True,
-        'no_warnings': True,
-        'noplaylist': True,
-        'outtmpl': str(AUDIO_DIR / "%(id)s.%(ext)s"),
+    # Let yt-dlp choose clients appropriate to this release and installed runtimes.
+    opts = {
+        "format": "bestaudio/best",
+        "js_runtimes": {"deno": {}, "node": {}},
+        "quiet": True,
+        "noplaylist": True,
+        "outtmpl": str(AUDIO_DIR / "%(id)s.source.%(ext)s"),
     }
+    legacy = {"youtube": {"player_client": ["android", "ios", "mweb", "web"]}}
+    for clients in (None, legacy):
+        if clients:
+            opts = {**opts, "extractor_args": clients}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                if not info:
+                    raise ValueError("未取得影片資訊，請檢查網址。")
+                downloads = info.get("requested_downloads") or [info]
+                source = Path(downloads[0].get("filepath") or ydl.prepare_filename(info))
+                break
+        except yt_dlp.utils.DownloadError as exc:
+            message = str(exc)
+            if any(reason in message.lower() for reason in (
+                "requested format is not available", "no video formats found",
+                "only images are available", "no formats found",
+            )):
+                if clients is None:
+                    continue
+                raise ValueError(
+                    "YouTube 未提供可用的音訊格式。請更新 yt-dlp[default]，"
+                    "安裝 Deno 並重新啟動 FFNote。若影片受限，可改用本機音訊。"
+                ) from exc
+            raise ValueError(f"YouTube 下載失敗：{message}") from exc
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-
-    video_id = info.get("id")
-    candidates = [
-        p for p in AUDIO_DIR.glob(f"{video_id}.*")
-        if p.suffix.lower() not in {".part", ".ytdl"}
-    ]
-
-    if not candidates:
-        raise FileNotFoundError(f"找不到下載的音訊：{video_id}")
-
+    if not source.is_file() or not source.stat().st_size:
+        raise ValueError("找不到下載完成的音訊檔，請重新下載。")
     return {
-        "id": video_id,
+        "id": info["id"],
         "title": info.get("title", "youtube_video"),
         "duration": info.get("duration"),
         "uploader": info.get("uploader"),
-        "source_file": candidates[0]
+        "source_file": source,
     }
 
 def convert_to_wav(source_file: Path, video_id: str) -> Path:
