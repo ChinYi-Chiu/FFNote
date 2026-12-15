@@ -1,17 +1,20 @@
 # core/summarizer.py
 import json
 import re
+from typing import Any
+
 import requests
-from typing import Dict, Any, List
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
 DEFAULT_MODEL = "qwen3.5:4b"
+
 
 def clean_json_string(text: str) -> str:
     """清理 Markdown 的 ```json codeblock"""
     text = re.sub(r"^```json\s*", "", text, flags=re.MULTILINE)
     text = re.sub(r"^```\s*", "", text, flags=re.MULTILINE)
     return text.strip()
+
 
 CHUNK_NOTE_SYSTEM_PROMPT = r"""
 你是一個嚴謹的技術筆記整理專家。
@@ -38,26 +41,34 @@ FINAL_SYNTHESIS_SYSTEM_PROMPT = r"""
 3. 💡 總結與核心價值
 """
 
+
 def summarize_single_chunk(
-    chunk: Dict[str, Any],
+    chunk: dict[str, Any],
     topic: str = "",
-    model_name: str = DEFAULT_MODEL
-) -> Dict[str, Any]:
+    model_name: str = DEFAULT_MODEL,
+    prompt: str = "",
+    strict: bool = False,
+) -> dict[str, Any]:
     text = chunk.get("corrected_text", chunk.get("text", ""))
-    
+
     user_prompt = f"""
 【影片主題】{topic if topic else "未指定"}
-【逐字稿區塊 ({chunk.get('start', 0):.1f}s -> {chunk.get('end', 0):.1f}s)】
+【逐字稿區塊 ({chunk.get("start", 0):.1f}s -> {chunk.get("end", 0):.1f}s)】
 {text}
 """
     payload = {
         "model": model_name,
         "messages": [
-            {"role": "system", "content": CHUNK_NOTE_SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt}
+            {
+                "role": "system",
+                "content": CHUNK_NOTE_SYSTEM_PROMPT
+                + "\n提煉重點時參考需求，保持 JSON 格式："
+                + prompt,
+            },
+            {"role": "user", "content": user_prompt},
         ],
         "stream": False,
-        "options": {"temperature": 0.2}
+        "options": {"temperature": 0.2},
     }
 
     try:
@@ -66,30 +77,47 @@ def summarize_single_chunk(
         content = res.json()["message"]["content"]
         cleaned_content = clean_json_string(content)
         data = json.loads(cleaned_content)
+        if strict and (
+            not isinstance(data, dict)
+            or not data.get("summary_points")
+            or any(
+                not isinstance(data.get(k, []), list)
+                or not all(isinstance(v, str) for v in data[k])
+                for k in ("summary_points", "keywords")
+                if k in data
+            )
+        ):
+            raise ValueError("分段筆記格式錯誤")
     except Exception as e:
-        data = {"summary_points": [f"筆記生成失敗: {str(e)}"], "keywords": []}
+        if strict:
+            raise
+        data = {"summary_points": [f"筆記生成失敗: {e!s}"], "keywords": []}
 
     return {
         "chunk_id": chunk.get("chunk_id"),
         "start": chunk.get("start"),
         "end": chunk.get("end"),
         "summary_points": data.get("summary_points", []),
-        "keywords": data.get("keywords", [])
+        "keywords": data.get("keywords", []),
     }
 
 
 def summarize_chunks(
-    corrected_chunks: List[Dict[str, Any]],
+    corrected_chunks: list[dict[str, Any]],
     topic: str = "",
-    model_name: str = DEFAULT_MODEL
-) -> Dict[str, Any]:
+    model_name: str = DEFAULT_MODEL,
+    prompt: str = "",
+    strict: bool = False,
+) -> dict[str, Any]:
     chunk_notes = []
     all_points_text = []
 
     for i, chunk in enumerate(corrected_chunks):
-        note = summarize_single_chunk(chunk, topic=topic, model_name=model_name)
+        note = summarize_single_chunk(
+            chunk, topic=topic, model_name=model_name, prompt=prompt, strict=strict
+        )
         chunk_notes.append(note)
-        
+
         points_str = "\n".join([f"- {p}" for p in note["summary_points"]])
         all_points_text.append(
             f"### [Chunk {note['chunk_id']:03d}] ({note['start']:.1f}s - {note['end']:.1f}s)\n{points_str}"
@@ -101,21 +129,27 @@ def summarize_chunks(
     payload = {
         "model": model_name,
         "messages": [
-            {"role": "system", "content": FINAL_SYNTHESIS_SYSTEM_PROMPT},
-            {"role": "user", "content": synthesis_prompt}
+            {
+                "role": "system",
+                "content": ("根據分段筆記以 Markdown 撰寫摘要，遵循以下需求：" + prompt)
+                if prompt
+                else FINAL_SYNTHESIS_SYSTEM_PROMPT,
+            },
+            {"role": "user", "content": synthesis_prompt},
         ],
         "stream": False,
-        "options": {"temperature": 0.3}
+        "options": {"temperature": 0.3},
     }
 
     try:
         res = requests.post(OLLAMA_URL, json=payload, timeout=300)
         res.raise_for_status()
         final_summary = res.json()["message"]["content"]
+        if strict and not final_summary.strip():
+            raise ValueError("摘要為空")
     except Exception as e:
-        final_summary = f"全片彙整失敗: {str(e)}"
+        if strict:
+            raise
+        final_summary = f"全片彙整失敗: {e!s}"
 
-    return {
-        "chunk_notes": chunk_notes,
-        "final_summary": final_summary
-    }
+    return {"chunk_notes": chunk_notes, "final_summary": final_summary}

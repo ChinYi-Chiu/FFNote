@@ -1,100 +1,267 @@
-# app.py
-import json
-from pathlib import Path
+from functools import partial
+
 import gradio as gr
 
-from core.config import OUTPUT_DIR
-from core.transcriber import download_youtube_audio, convert_to_wav, run_transcription
-from core.chunker import build_chunks
-from core.corrector import correct_chunks, get_ollama_models
-from core.summarizer import summarize_chunks
+from core.corrector import get_ollama_models
+from core.pipeline import OFFLINE, Pipeline, Settings
 
-# 自動取得本地已安裝的 Ollama 模型
-available_ollama_models = get_ollama_models()
-default_ollama_model = available_ollama_models[0]
+ROLES = ["通用", "電子工程師", "音樂家", "醫學講師", "軟體工程師"]
+PROMPTS = {
+    "技術筆記": "",
+    "會議紀錄": "整理議題、決議、待辦、負責人和期限，未提及者請勿推測。",
+    "課程複習": "整理學習目標、概念、例子和複習問題。",
+    "快速導讀": "用五個短句列出最值得記住的內容。",
+}
+LANGUAGES = ["英文", "日文", "韓文", "法文", "德文", "西班牙文", "繁體中文", "簡體中文"]
+TRACKS = {"raw": "原始逐字稿", "corrected": "校正後逐字稿", "translated": "翻譯後逐字稿"}
 
-def process_pipeline(url_or_file, topic, whisper_model_name, ollama_model_name, progress=gr.Progress()):
-    progress(0.0, desc="開始處理...")
-    
-    # 1. 取得音訊
-    if url_or_file.startswith("http"):
-        progress(0.1, desc="正在下載 YouTube 音訊...")
-        info = download_youtube_audio(url_or_file)
-        wav_path = convert_to_wav(info["source_file"], info["id"])
-        title = info["title"]
-    else:
-        wav_path = Path(url_or_file)
-        title = wav_path.stem
 
-    # 2. Whisper 轉錄
-    progress(0.3, desc="正在執行 Whisper 轉錄...")
-    segments, info = run_transcription(wav_path, model_size=whisper_model_name)
-    raw_text = "\n".join([f"[{s['start']:.1f}s -> {s['end']:.1f}s] {s['text']}" for s in segments])
+def process_pipeline(
+    url_or_file, topic, whisper_model_name, ollama_model_name, progress=gr.Progress()  # noqa: B008
+):
+    """Keep the original four-output API for existing clients."""
+    pipeline = Pipeline()
+    pipeline.run(
+        url_or_file, whisper_model_name, Settings(topic, ollama_model_name), progress, gr.Warning
+    )
+    return pipeline.text("raw"), pipeline.text("corrected"), pipeline.diff, pipeline.summary
 
-    # 3. 語意切片
-    progress(0.5, desc="正在進行語意切片 (Chunking)...")
-    chunks = build_chunks(segments)
 
-    # 4. LLM 錯別字校正 (將 UI 選取的 ollama_model_name 帶入)
-    progress(0.65, desc="正在執行 Ollama 逐字稿校正...")
-    corrected_chunks = correct_chunks(chunks, topic=topic, model_name=ollama_model_name)
-    
-    corrected_text_list = []
-    diff_list = []
-    for c in corrected_chunks:
-        corrected_text_list.append(f"[{c['start']:.1f}s -> {c['end']:.1f}s] {c['corrected_text']}")
-        if c.get("changes"):
-            for ch in c["changes"]:
-                diff_list.append(f"[{c['chunk_id']:03d}] {ch.get('original')} → {ch.get('corrected')} ({ch.get('reason')})")
+def refresh_model(current):
+    choices = get_ollama_models()
+    value = current if current in choices else next(iter(choices), None)
+    return gr.update(choices=choices, value=value)
 
-    full_corrected_text = "\n".join(corrected_text_list)
-    diff_report = "\n".join(diff_list) if diff_list else "未發現明顯錯別字修正。"
 
-    # 5. LLM Chunked 重點筆記與全片總結
-    progress(0.85, desc="正在生成 Chunked 重點筆記與總結...")
-    summary_res = summarize_chunks(corrected_chunks, topic=topic, model_name=ollama_model_name)
+def preflight(model):
+    return "" if model in get_ollama_models() else OFFLINE
 
-    chunk_notes_md = []
-    for n in summary_res["chunk_notes"]:
-        pts = "\n".join([f"- {p}" for p in n["summary_points"]])
-        kw = ", ".join(n["keywords"])
-        chunk_notes_md.append(f"#### ⏱️ [{n['start']:.1f}s - {n['end']:.1f}s] Chunk {n['chunk_id']}\n{pts}\n\n**關鍵字**: `{kw}`")
 
-    final_markdown = f"# 📝 全片技術摘要\n\n{summary_res['final_summary']}\n\n---\n# 🧩 分段詳細筆記\n\n" + "\n\n".join(chunk_notes_md)
+def save(pipeline, name, text):
+    if not pipeline or name not in pipeline.active:
+        return
+    changed = pipeline.active[name].edit(text)
+    if changed and name == "corrected":
+        pipeline.dirty = True
 
-    progress(1.0, desc="處理完成！")
-    return raw_text, full_corrected_text, diff_report, final_markdown
 
-# Gradio 介面配置
-with gr.Blocks(title="YouTube 語音轉錄與 LLM 筆記專家") as demo:
-    gr.Markdown("# 🎙️ YouTube 語音轉錄與 LLM 筆記整理系統")
-    
+def autosave(name, pipeline, text):
+    try:
+        save(pipeline, name, text)
+    except ValueError as exc:
+        return str(exc)
+    return "已暫存" if pipeline and name in pipeline.active else ""
+
+
+def start(
+    pipeline,
+    source,
+    topic,
+    whisper,
+    model,
+    script,
+    correct,
+    summarize,
+    mode,
+    preset_role,
+    custom_role,
+    preset_prompt,
+    custom_prompt,
+    translate,
+    target,
+    raw,
+    corrected,
+    translated,
+    progress=gr.Progress(),  # noqa: B008
+):
+    pipeline = pipeline or Pipeline()
+    advanced = mode == "進階版"
+    role = custom_role.strip() if advanced else preset_role
+    if advanced and (len(role) > 60 or len(role.splitlines()) > 1):
+        raise gr.Error("校正角色請使用 60 字以內的單行領域名稱。")
+    if translate and not (target or "").strip():
+        raise gr.Error("請填寫翻譯語言。")
+    prompt = custom_prompt.strip() if advanced else PROMPTS[preset_prompt]
+    settings = Settings(
+        topic, model, script, correct, summarize, role, prompt, target if translate else ""
+    )
+    try:
+        for name, text in zip(TRACKS, (raw, corrected, translated)):
+            save(pipeline, name, text)
+        pipeline.run(source, whisper, settings, progress, gr.Warning)
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+    return (
+        pipeline,
+        *(pipeline.text(name) for name in TRACKS),
+        pipeline.diff,
+        pipeline.summary,
+        None,
+        "",
+    )
+
+
+def update_notes(pipeline, corrected, translated, progress=gr.Progress()):  # noqa: B008
+    try:
+        save(pipeline, "corrected", corrected)
+        if not pipeline or not pipeline.dirty:
+            return gr.skip(), gr.skip()
+        save(pipeline, "translated", translated)
+        pipeline.downstream(progress, gr.Warning)
+        return pipeline.summary, pipeline.text("translated")
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+
+
+def history(name, action, pipeline, text):
+    if not pipeline or name not in pipeline.active:
+        return gr.skip()
+    track = pipeline.active[name]
+    try:
+        save(pipeline, name, text)
+    except ValueError:
+        # Undo also lets users recover from a malformed timestamp.
+        return track.read()
+    if track.edit(track.read(), action) and name == "corrected":
+        pipeline.dirty = True
+    return track.read()
+
+
+def export(name, pipeline, text):
+    if not pipeline or name not in pipeline.active:
+        raise gr.Error("請先生成此版本的逐字稿。")
+    try:
+        save(pipeline, name, text)
+        return pipeline.active[name].export()
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+
+
+def editor(name, label):
+    with gr.Tab(label):
+        box = gr.Textbox(
+            label=label,
+            lines=15,
+            interactive=True,
+            info="保留每行時間標記，只編輯文字。"
+            + {
+                "raw": "再次按開始才會套用修改。",
+                "corrected": "離開編輯框後自動更新筆記與翻譯。",
+                "translated": "匯出時使用最新文字。",
+            }[name],
+        )
+        with gr.Row():
+            undo = gr.Button("復原 Undo")
+            redo = gr.Button("重做 Redo")
+            download = gr.Button("匯出全片 SRT")
+        return box, undo, redo, download
+
+
+# Serialize file edits and node changes, including events from different controls.
+QUEUE = {"concurrency_id": "pipeline", "concurrency_limit": 1}
+models = get_ollama_models()
+with gr.Blocks(title="FFNote") as demo:
+    session = gr.State(None)
+    warning = gr.Textbox(visible=False)
+    gr.Markdown("# 🎙️ FFNote · 語音轉錄與筆記")
     with gr.Row():
-        with gr.Column():
-            input_source = gr.Textbox(label="YouTube 網址 或 本地音訊路徑", placeholder="[https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=)...")
-            topic_input = gr.Textbox(label="影片主題 / 領域知識 (幫助 LLM 校正專有名詞)", placeholder="例如：交流電路、相量、微控制器")
-            
+        with gr.Column(scale=2):
+            source = gr.Textbox(label="YouTube 網址或本機音訊路徑")
+            topic = gr.Textbox(label="影片主題 / 領域知識")
             with gr.Row():
-                whisper_model = gr.Dropdown(["large-v3-turbo", "large-v3", "medium", "small"], value="large-v3-turbo", label="Whisper 模型")
-                # 動態載入 Ollama 下拉選單與預設值
-                ollama_model = gr.Dropdown(choices=available_ollama_models, value=default_ollama_model, label="Ollama 模型")
-            
-            submit_btn = gr.Button("🚀 開始轉錄與筆記生成", variant="primary")
-
-        with gr.Column():
+                whisper = gr.Dropdown(
+                    ["large-v3-turbo", "large-v3", "medium", "small"],
+                    value="large-v3-turbo",
+                    label="Whisper 模型",
+                )
+                script = gr.Radio(["繁體中文", "簡體中文"], value="繁體中文", label="逐字稿")
+            model = gr.Dropdown(models, value=next(iter(models), None), label="Ollama 模型")
+            refresh = gr.Button("重新偵測 Ollama 模型")
+            with gr.Row():
+                correct = gr.Checkbox(True, label="校正 Corrector")
+                summarize = gr.Checkbox(True, label="總結 Summarizer")
+                translate = gr.Checkbox(False, label="翻譯")
+            target = gr.Dropdown(LANGUAGES, value="英文", label="翻譯語言", allow_custom_value=True)
+            with gr.Accordion("提示詞設定", open=False):
+                mode = gr.Radio(["簡易版", "進階版"], value="簡易版", label="設定方式")
+                with gr.Group() as simple:
+                    preset_role = gr.Dropdown(ROLES, value=ROLES[0], label="校正角色範本")
+                    preset_prompt = gr.Dropdown(list(PROMPTS), value="技術筆記", label="總結範本")
+                with gr.Group(visible=False) as advanced:
+                    custom_role = gr.Textbox(label="校正角色 / 領域背景", max_lines=1)
+                    custom_prompt = gr.Textbox(
+                        label="總結需求", lines=4, placeholder="例如：依照發言順序整理會議決議"
+                    )
+                mode.change(
+                    lambda m: (gr.update(visible=m == "簡易版"), gr.update(visible=m == "進階版")),
+                    mode,
+                    [simple, advanced],
+                )
+            submit = gr.Button("開始轉錄與筆記生成", variant="primary")
+        with gr.Column(scale=3):
             with gr.Tabs():
-                with gr.TabItem("📄 原始逐字稿"):
-                    out_raw = gr.TextArea(lines=18, label="Whisper 原始輸出")
-                with gr.TabItem("✏️ 校正後逐字稿"):
-                    out_corrected = gr.TextArea(lines=12, label="LLM 校正內文")
-                    out_diff = gr.TextArea(lines=6, label="修正紀錄 (Diff)")
-                with gr.TabItem("📚 全片重點筆記"):
-                    out_notes = gr.Markdown()
+                editors = {name: editor(name, label) for name, label in TRACKS.items()}
+                with gr.Tab("修正紀錄"):
+                    diff = gr.Textbox(label="差異", lines=12, interactive=False)
+                with gr.Tab("全片重點筆記"):
+                    summary = gr.Markdown()
+            status = gr.Markdown()
+            file = gr.File(label="最新匯出（修改後請重新匯出）", interactive=False)
 
-    submit_btn.click(
-        fn=process_pipeline,
-        inputs=[input_source, topic_input, whisper_model, ollama_model],
-        outputs=[out_raw, out_corrected, out_diff, out_notes]
+    boxes = [item[0] for item in editors.values()]
+    refresh.click(refresh_model, model, model)
+    demo.load(refresh_model, model, model)
+    submit.click(preflight, model, warning).then(
+        lambda msg: msg,
+        warning,
+        warning,
+        js="(msg) => { if (msg) window.alert(msg); return [msg]; }",
+    ).then(
+        start,
+        [
+            session,
+            source,
+            topic,
+            whisper,
+            model,
+            script,
+            correct,
+            summarize,
+            mode,
+            preset_role,
+            custom_role,
+            preset_prompt,
+            custom_prompt,
+            translate,
+            target,
+            *boxes,
+        ],
+        [session, *boxes, diff, summary, file, status],
+        **QUEUE,
+    )
+    for name, (box, undo, redo, download) in editors.items():
+        box.input(
+            partial(autosave, name),
+            [session, box],
+            status,
+            trigger_mode="multiple",
+            show_progress="hidden",
+            **QUEUE,
+        )
+        for button, action in ((undo, "undo"), (redo, "redo")):
+            event = button.click(partial(history, name, action), [session, box], box, **QUEUE)
+            if name == "corrected":
+                event.then(update_notes, [session, *boxes[1:]], [summary, boxes[2]], **QUEUE)
+        download.click(partial(export, name), [session, box], file, **QUEUE)
+    boxes[1].blur(update_notes, [session, *boxes[1:]], [summary, boxes[2]], **QUEUE)
+
+    # Hidden trigger retains the named Gradio API and its original input order.
+    gr.Button(visible=False).click(
+        process_pipeline,
+        [source, topic, whisper, model],
+        [boxes[0], boxes[1], diff, summary],
+        api_name="process_pipeline",
+        **QUEUE,
     )
 
 if __name__ == "__main__":

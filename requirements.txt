@@ -6,3 +6,5 @@ torch
 nvidia-cublas-cu12
 nvidia-cudnn-cu12
 nvidia-cuda-nvrtc-cu12
+opencc-python-reimplemented>=0.1.7
+pypinyin>=0.50
