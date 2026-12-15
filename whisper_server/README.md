@@ -1,0 +1,41 @@
+# Ubuntu 內網 Whisper 服務
+
+適合單張 Titan RTX（24 GB 顯存）。服務使用 CUDA FP16，一次只執行一個任務，不會在 CUDA 失敗時靜默切換 CPU。與直接安裝的 Ollama 分開執行，不需要 Docker，也不需要修改 Ollama。
+
+## 安裝與啟動
+
+把整個 `whisper_server` 資料夾放在 Ubuntu 主機，使用一般使用者執行。建議 Ubuntu 22.04 或 24.04、Python 3.10 至 3.12，先確認 NVIDIA 驅動支援 CUDA 12，且 `nvidia-smi` 看得到 Titan RTX。安裝腳本會在獨立的虛擬環境安裝 CUDA 12 的 cuBLAS、cuDNN 9 和 Faster-Whisper。
+
+```bash
+cd whisper_server
+sudo apt update
+sudo apt install -y python3-venv
+bash setup.sh
+hostname -I
+```
+
+將下例的位址換成 Ubuntu 主機實際的內網 IP。若位址確實為畫面中的 `192.168.18.41`，可直接使用。預設僅監聽本機。下列指令每次產生一個新 Token，請保留本次顯示的值供客戶端使用。
+
+```bash
+export WHISPER_HOST=192.168.18.41
+export WHISPER_TOKEN="$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')"
+printf '%s\n' "$WHISPER_TOKEN"
+bash start.sh
+```
+
+保持終端機執行，或使用 tmux。停止服務按 Ctrl+C。若已啟用 UFW，可用 `sudo ufw allow from 192.168.18.50 to any port 8000 proto tcp`，請把 `192.168.18.50` 改為 FFNote 電腦的 IP。只開放可信任電腦，勿將服務轉發到公網。HTTP 沒有加密，Token 只能做存取控制。跨不受信任的網路請使用 HTTPS 反向代理或 SSH 通道。
+
+## FFNote 端
+
+1. Windows 完整版可直接使用。只需要遠端轉錄時可在新目錄以 Python 3.11 執行 `setup_client.bat`，再執行 `run_gui.bat`。輕量版不安裝 Torch、Faster-Whisper、CUDA。FFmpeg 仍需在 PATH。
+2. 展開「Whisper 伺服器」，填寫 `http://192.168.18.41:8000` 和 Token，按「檢查 Whisper 伺服器」。若未設定 WHISPER_TOKEN，欄位可留空。請勿把 Token 加在網址中。
+3. Ollama 欄位另填 `http://192.168.18.41:11434`，按「檢查模型」。兩個服務互相獨立。Whisper 只接受 FFNote 提供的這個服務協定。
+4. 首次可用一小段音訊、`small` 模型先測試，再選 `large-v3-turbo`。模型首次使用時由伺服器從 Hugging Face 下載，之後重用磁碟快取。健康檢查不會下載模型。可在 Ubuntu 另開終端機執行 `watch -n 1 nvidia-smi` 和 `free -h` 確認負載。
+
+## 8 GB RAM 與 GPU 共用
+
+只啟動一個 Uvicorn worker。相同模型連續使用時常駐，切換前先釋放舊模型。預設閒置 120 秒後釋放，若 Ollama 和 Whisper 合用 GPU 時出現顯存不足，可在啟動前執行 `export WHISPER_IDLE_SECONDS=0`，讓每次轉錄完成後釋放模型。這無法強制卸載 Ollama 已載入的模型。系統 RAM 只有 8 GB 時請避免同時執行多個大型模型，長片建議先分段。服務支援 1 個執行中及 6 個排隊任務。
+
+## 傳輸及保存
+
+客戶端只上傳 16 kHz 單聲道 PCM16 WAV，單檔上限 256 MiB（約 139 分鐘）。伺服器會暫存上傳音訊並在任務完成或失敗時刪除。進度與剩餘時間依已辨識片段估算。相同 WAV 與模型可在一小時內重用記憶體中的結果，重新啟動後清空。指定「從下載開始」或「從 Whisper 開始」會略過結果快取。若服務中斷，客戶端會顯示錯誤，不會回退到本機推論。

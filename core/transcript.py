@@ -35,13 +35,17 @@ class Track:
         draft.replace(self.temp)
 
     def parse(self, content):
+        return self.parse_lines(self.labels, content)
+
+    @staticmethod
+    def parse_lines(labels, content):
         lines = content.replace("\r\n", "\n").rstrip("\n").split("\n")
-        if len(lines) != len(self.times) or any(
+        if len(lines) != len(labels) or any(
             not (line == label or line.startswith(label + " "))
-            for line, label in zip(lines, self.labels)
+            for line, label in zip(lines, labels)
         ):
             raise ValueError("請保留原有時間標記和行數，每段一行。")
-        return [line[len(label) :].strip() for line, label in zip(lines, self.labels)]
+        return [line[len(label) :].strip() for line, label in zip(lines, labels)]
 
     def read(self):
         return self.temp.read_text(encoding="utf8")

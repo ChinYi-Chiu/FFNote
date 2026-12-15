@@ -1,0 +1,5 @@
+yt-dlp[default]>=2025.11.12
+requests
+gradio>=4.0.0
+opencc-python-reimplemented>=0.1.7
+pypinyin>=0.50

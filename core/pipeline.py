@@ -4,6 +4,7 @@ import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from uuid import uuid4
 
 import requests
 from opencc import OpenCC
@@ -17,9 +18,22 @@ from core.corrector import (
     validate_correction,
 )
 from core.ollama import chat
+from core.remote_whisper import remote_transcribe
+from core.runs import record
 from core.summarizer import summarize_chunks
 from core.transcriber import convert_to_wav, download_youtube_audio, run_transcription
 from core.transcript import Track
+
+STAGES = {
+    "auto": "自動（沿用快取）",
+    "full": "從下載開始（全部重跑）",
+    "whisper": "從 Whisper 開始（沿用音訊）",
+    "correct_only": "只重新校正原稿",
+    "correct": "從原稿重新校正（跳過下載及 Whisper）",
+    "downstream": "重做筆記與翻譯（沿用校正稿或原稿）",
+    "summary": "只重做筆記",
+    "translation": "只重做翻譯",
+}
 
 OFFLINE = "Ollama 未啟動或無可用模型，將不會執行 Corrector 與 Summarizer，翻譯也會略過。"
 
@@ -35,6 +49,7 @@ class Settings:
     prompt: str = ""
     target: str = ""
     address: str = ""
+    whisper_address: str = ""
 
 
 @lru_cache(maxsize=2)
@@ -92,6 +107,8 @@ class Pipeline:
     """One workspace per browser session. Cache each node by its actual inputs."""
 
     def __init__(self, root=OUTPUT_DIR):
+        self.source = ""
+        self.whisper_name = "large-v3-turbo"
         self.root = Path(tempfile.mkdtemp(dir=root, prefix="session-"))
         self.audio = {}
         self.whisper = {}
@@ -103,17 +120,25 @@ class Pipeline:
         self.summary = ""
 
     def track(self, name, key, segments):
-        track = Track(self.root / key, name, segments)
+        track = Track(self.root / uuid4().hex, name, segments)
         self.tracks[key] = track
         return track
 
-    def transcribe(self, source, whisper, script, progress):
+    def transcribe(self, source, whisper, script, progress, address="", token="", stage="auto"):
         source = source.strip()
         if source.startswith(("https://", "http://")):
             media = source
-            if media not in self.audio:
+            if (
+                stage == "full"
+                or media not in self.audio
+                or (stage == "whisper" and not Path(self.audio[media]).is_file())
+            ):
                 progress(0.1, desc="下載與轉換音訊")
-                info = download_youtube_audio(source)
+                info = (
+                    download_youtube_audio(source, force=True)
+                    if stage == "full"
+                    else download_youtube_audio(source)
+                )
                 self.audio[media] = convert_to_wav(info["source_file"], info["id"])
             path = self.audio[media]
         else:
@@ -122,23 +147,28 @@ class Pipeline:
                 raise ValueError("請輸入有效的本機檔案路徑或 YouTube 網址。")
             stat = path.stat()
             media = (str(path), stat.st_size, stat.st_mtime_ns)
-        key = digest((media, whisper))
-        if key not in self.whisper:
+        key = digest((media, whisper, address))
+        force = stage in ("full", "whisper")
+        if force or key not in self.whisper:
             progress(0.25, desc="Whisper 轉錄")
-            segments, _ = run_transcription(path, model_size=whisper)
+            if address:
+                segments = remote_transcribe(path, whisper, address, token, progress, force)
+            else:
+                segments, _ = run_transcription(path, model_size=whisper)
             if not segments:
                 raise ValueError("偵測不到語音。")
-            self.whisper[key] = segments
-        raw_key = digest(("raw", key, script))
+            self.whisper[key] = (uuid4().hex, segments)
+        raw_key = digest(("raw", self.whisper[key][0], script))
         if raw_key not in self.tracks:
             convert = converter(script).convert
             segments = [
-                dict(s, text=convert(" ".join(s["text"].splitlines()))) for s in self.whisper[key]
+                dict(s, text=convert(" ".join(s["text"].splitlines())))
+                for s in self.whisper[key][1]
             ]
             self.track("raw", raw_key, segments)
         return self.tracks[raw_key]
 
-    def correct(self, raw, settings, progress, warn):
+    def correct(self, raw, settings, progress, warn, force=False):
         key = digest(
             (
                 "correct",
@@ -150,7 +180,7 @@ class Pipeline:
                 settings.role,
             )
         )
-        if key not in self.tracks:
+        if force or key not in self.tracks:
             segments = raw.segments()
             batches = list(subtitle_batches(segments))
             changes = {}
@@ -182,17 +212,35 @@ class Pipeline:
             self.track("corrected", key, output)
         return self.tracks[key]
 
-    def run(self, source, whisper, settings, progress, warn):
+    def run(self, source, whisper, settings, progress, warn, stage="auto", token=""):
+        if stage not in STAGES:
+            raise ValueError("未知執行起點")
+        reuse = stage in ("correct", "correct_only", "downstream", "summary", "translation")
+        if reuse and "raw" not in self.active:
+            raise ValueError("請先載入 Run 或產生原稿。")
         online = settings.model in get_ollama_models(settings.address)
+        if reuse and not online:
+            raise ValueError("無可用的 Ollama 模型，已保留原稿。請先檢查模型。")
         if not online:
             warn(OFFLINE)
-        raw = self.transcribe(source, whisper, settings.script, progress)
+        if reuse:
+            raw = self.active["raw"]
+            if stage not in ("correct", "correct_only"):
+                self.settings = settings
+                self.downstream(progress, warn, online, stage)
+                return
+        else:
+            raw = self.transcribe(
+                source, whisper, settings.script, progress, settings.whisper_address, token, stage
+            )
+            self.source = source
+            self.whisper_name = whisper
         self.active = {"raw": raw}
         self.settings = settings
         self.diff = ""
-        if online and settings.correct:
+        if online and (settings.correct or reuse):
             try:
-                corrected = self.correct(raw, settings, progress, warn)
+                corrected = self.correct(raw, settings, progress, warn, reuse)
                 self.active["corrected"] = corrected
                 self.diff = (
                     "\n".join(
@@ -205,26 +253,34 @@ class Pipeline:
             except ValueError as exc:
                 warn(str(exc))
                 online = False
-        self.downstream(progress, warn, online)
+        if stage == "correct_only":
+            self.summary = ""
+            self.dirty = False
+            record(self)
+            return
+        self.downstream(progress, warn, online, stage)
 
-    def downstream(self, progress, warn, online=None):
+    def downstream(self, progress, warn, online=None, stage="auto"):
         settings = self.settings
         source = self.active.get("corrected", self.active["raw"])
-        self.active.pop("translated", None)
-        self.summary = ""
+        if stage != "summary":
+            self.active.pop("translated", None)
+        if stage != "translation":
+            self.summary = ""
         self.dirty = False
         if online is None:
             online = settings.model in get_ollama_models(settings.address)
             if not online:
                 warn(OFFLINE)
         if not online:
+            record(self)
             return
         segments = source.segments()
         base = (segments, settings.model, settings.address)
-        if settings.summarize:
+        if stage == "summary" or (settings.summarize and stage != "translation"):
             key = digest((base, settings.topic, settings.prompt))
             try:
-                if key not in self.summaries:
+                if stage != "auto" or key not in self.summaries:
                     progress(0.75, desc="生成筆記")
                     self.summaries[key] = notes(segments, settings)
                 self.summary = self.summaries[key]
@@ -236,10 +292,10 @@ class Pipeline:
                 AttributeError,
             ) as exc:
                 warn(f"筆記生成失敗：{exc}")
-        if settings.target:
+        if settings.target and stage != "summary":
             key = digest(("translation", base, settings.target))
             try:
-                if key not in self.tracks:
+                if stage != "auto" or key not in self.tracks:
                     output = []
                     for i, s in enumerate(segments):
                         progress(
@@ -255,6 +311,8 @@ class Pipeline:
                 self.active["translated"] = self.tracks[key]
             except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
                 warn(f"翻譯失敗：{exc}")
+
+        record(self)
 
     def text(self, name):
         return self.active[name].read() if name in self.active else ""

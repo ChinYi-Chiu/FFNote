@@ -4,7 +4,9 @@ import gradio as gr
 
 from core.corrector import get_ollama_models
 from core.ollama import list_models, normalize_endpoint
-from core.pipeline import OFFLINE, Pipeline, Settings
+from core.pipeline import OFFLINE, STAGES, Pipeline, Settings
+from core.remote_whisper import check_server
+from core.runs import available, restore, restore_visible
 
 ROLES = ["通用", "電子工程師", "音樂家", "醫學講師", "軟體工程師"]
 PROMPTS = {
@@ -38,7 +40,10 @@ def refresh_model(address, current):
         choices = list_models(endpoint)
     except ValueError as exc:
         return gr.update(choices=[], value=None), f"檢查失敗：{exc}", address.strip()
-    value = current if current in choices else next(iter(choices), None)
+    value = next(
+        (m for m in choices if m.casefold() == (current or "").casefold()),
+        next(iter(choices), None),
+    )
     status = (
         f"已連線至 {endpoint}，找到 {len(choices)} 個模型。"
         if choices
@@ -62,9 +67,13 @@ def checked_endpoint(address, checked):
         raise gr.Error(str(exc)) from exc
 
 
-def preflight(model, address, checked):
+def preflight(model, address, checked, stage):
     endpoint = checked_endpoint(address, checked)
-    return "" if model in get_ollama_models(endpoint) else OFFLINE
+    if model in get_ollama_models(endpoint):
+        return ""
+    if stage not in ("auto", "full", "whisper"):
+        raise gr.Error("請檢查 Ollama 模型。原稿已保留，不會重新下載或轉錄。")
+    return OFFLINE
 
 
 def save(pipeline, name, text):
@@ -85,6 +94,9 @@ def autosave(name, pipeline, text):
 
 def start(
     pipeline,
+    stage,
+    whisper_address,
+    token,
     source,
     topic,
     whisper,
@@ -107,10 +119,19 @@ def start(
     progress=gr.Progress(),  # noqa: B008
 ):
     pipeline = pipeline or Pipeline()
+    try:
+        stage = restore_visible(pipeline, raw, corrected, translated, source, whisper, stage)
+    except ValueError as exc:
+        raise gr.Error(f"無法還原畫面原稿：{exc}") from exc
     advanced = mode == "進階版"
     role = custom_role.strip() if advanced else preset_role
     if advanced and (len(role) > 60 or len(role.splitlines()) > 1):
         raise gr.Error("校正角色請使用 60 字以內的單行領域名稱。")
+    if stage == "correct_only":
+        translate = False
+        summarize = False
+    if stage == "translation":
+        translate = True
     if translate and not (target or "").strip():
         raise gr.Error("請填寫翻譯語言。")
     prompt = custom_prompt.strip() if advanced else PROMPTS[preset_prompt]
@@ -124,11 +145,12 @@ def start(
         prompt,
         target if translate else "",
         address=checked_endpoint(address, checked),
+        whisper_address=whisper_address.strip(),
     )
     try:
         for name, text in zip(TRACKS, (raw, corrected, translated)):
             save(pipeline, name, text)
-        pipeline.run(source, whisper, settings, progress, gr.Warning)
+        pipeline.run(source, whisper, settings, progress, gr.Warning, stage, token)
     except ValueError as exc:
         raise gr.Error(str(exc)) from exc
     return (
@@ -137,7 +159,9 @@ def start(
         pipeline.diff,
         pipeline.summary,
         None,
-        "",
+        f"執行完成 · {STAGES[stage]}",
+        refresh_runs(),
+        stage,
     )
 
 
@@ -180,6 +204,38 @@ def export(name, pipeline, text):
         raise gr.Error(str(exc)) from exc
 
 
+def refresh_runs():
+    choices = available()
+    return gr.update(choices=choices, value=choices[0][1] if choices else None)
+
+
+def load_run(selection, upload, address, current):
+    pipeline = Pipeline()
+    try:
+        data = restore(pipeline, selection, upload)
+        pipeline.settings = Settings(
+            topic=data.get("topic", ""),
+            model=current,
+            script=data.get("script", "繁體中文"),
+            address=normalize_endpoint(address),
+        )
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise gr.Error(f"無法載入：{exc}") from exc
+    return (
+        pipeline,
+        pipeline.source,
+        pipeline.settings.topic,
+        pipeline.whisper_name,
+        pipeline.settings.script,
+        "correct_only",
+        *(pipeline.text(name) for name in TRACKS),
+        pipeline.diff,
+        pipeline.summary,
+        None,
+        "已載入原稿，預設只重新校正。請確認目前的 Ollama 模型。",
+    )
+
+
 def editor(name, label):
     with gr.Tab(label):
         box = gr.Textbox(
@@ -208,6 +264,17 @@ with gr.Blocks(title="FFNote") as demo:
     gr.Markdown("# 🎙️ FFNote · 語音轉錄與筆記")
     with gr.Row():
         with gr.Column(scale=2):
+            with gr.Accordion("Runs · 歷史紀錄與匯入", open=False):
+                runs = gr.Dropdown([], label="歷史紀錄", interactive=True, allow_custom_value=True)
+                with gr.Row():
+                    reload_runs = gr.Button("更新紀錄")
+                    load = gr.Button("Load Run · 載入紀錄")
+                upload = gr.File(
+                    label="匯入原稿（帶時間的 TXT 或 SRT）",
+                    file_types=[".txt", ".srt"],
+                    type="filepath",
+                )
+                import_button = gr.Button("匯入逐字稿")
             source = gr.Textbox(label="YouTube 網址或本機音訊路徑")
             topic = gr.Textbox(label="影片主題 / 領域知識")
             with gr.Row():
@@ -217,6 +284,17 @@ with gr.Blocks(title="FFNote") as demo:
                     label="Whisper 模型",
                 )
                 script = gr.Radio(["繁體中文", "簡體中文"], value="繁體中文", label="逐字稿")
+            with gr.Accordion("Whisper 伺服器（留空使用本機）", open=False):
+                whisper_address = gr.Textbox(
+                    label="Whisper API 位址",
+                    value="",
+                    placeholder="http://192.168.18.41:8000",
+                    info="填寫後會將音訊傳到這台伺服器，請確認位址可信。",
+                )
+                token = gr.Textbox(type="password", label="Whisper Token（選填）", value="")
+                check_whisper = gr.Button("檢查 Whisper 伺服器")
+                whisper_status = gr.Textbox(label="Whisper 狀態", interactive=False)
+                check_whisper.click(check_server, [whisper_address, token], whisper_status)
             checked = gr.State("")
             address = gr.Textbox(
                 label="Ollama API 位址",
@@ -226,7 +304,9 @@ with gr.Blocks(title="FFNote") as demo:
             )
             refresh = gr.Button("檢查模型")
             connection = gr.Textbox(label="Ollama 連線狀態", interactive=False)
-            model = gr.Dropdown([], value=None, label="Ollama 模型", interactive=True)
+            model = gr.Dropdown(
+                [], value=None, label="Ollama 模型", interactive=True, allow_custom_value=True
+            )
             with gr.Row():
                 correct = gr.Checkbox(True, label="校正 Corrector")
                 summarize = gr.Checkbox(True, label="總結 Summarizer")
@@ -247,7 +327,13 @@ with gr.Blocks(title="FFNote") as demo:
                     mode,
                     [simple, advanced],
                 )
-            submit = gr.Button("開始轉錄與筆記生成", variant="primary")
+            stage = gr.Dropdown(
+                [(label, key) for key, label in STAGES.items()],
+                value="auto",
+                label="執行起點",
+                info="從校正或後續步驟開始時使用畫面上的稿件，忽略影片欄位。指定單一步驟時會強制執行該步驟。",
+            )
+            submit = gr.Button("依選定起點執行", variant="primary")
         with gr.Column(scale=3):
             with gr.Tabs():
                 editors = {name: editor(name, label) for name, label in TRACKS.items()}
@@ -260,18 +346,48 @@ with gr.Blocks(title="FFNote") as demo:
 
     boxes = [item[0] for item in editors.values()]
     model_outputs = [model, connection, checked]
-    address.input(address_changed, address, model_outputs, show_progress="hidden")
+    address.change(address_changed, address, model_outputs, show_progress="hidden")
     refresh.click(refresh_model, [address, model], model_outputs)
     demo.load(refresh_model, [address, model], model_outputs)
-    submit.click(preflight, [model, address, checked], warning).success(
+    demo.load(refresh_runs, None, runs)
+    reload_runs.click(refresh_runs, None, runs)
+    load_outputs = [
+        session,
+        source,
+        topic,
+        whisper,
+        script,
+        stage,
+        *boxes,
+        diff,
+        summary,
+        file,
+        status,
+    ]
+    load.click(
+        lambda selection, a, m: load_run(selection, None, a, m),
+        [runs, address, model],
+        load_outputs,
+        **QUEUE,
+    )
+    import_button.click(
+        lambda path, a, m: load_run(None, path, a, m),
+        [upload, address, model],
+        load_outputs,
+        **QUEUE,
+    )
+    submit.click(preflight, [model, address, checked, stage], warning).success(
         lambda msg: msg,
         warning,
         warning,
         js="(msg) => { if (msg) window.alert(msg); return [msg]; }",
-    ).then(
+    ).success(
         start,
         [
             session,
+            stage,
+            whisper_address,
+            token,
             source,
             topic,
             whisper,
@@ -290,7 +406,7 @@ with gr.Blocks(title="FFNote") as demo:
             target,
             *boxes,
         ],
-        [session, *boxes, diff, summary, file, status],
+        [session, *boxes, diff, summary, file, status, runs, stage],
         **QUEUE,
     )
     for name, (box, undo, redo, download) in editors.items():
