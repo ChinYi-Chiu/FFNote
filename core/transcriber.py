@@ -5,9 +5,19 @@ from pathlib import Path
 import yt_dlp
 
 from core.config import AUDIO_DIR
+from core.timing import download_reporter, report, step
 
 
 def download_youtube_audio(url: str, force=False) -> dict:
+    def progress_hook(event):
+        if event.get("status") == "downloading":
+            size = event.get("total_bytes") or event.get("total_bytes_estimate")
+            received = event.get("downloaded_bytes", 0)
+            label = f"下載音訊 · {received / 1048576:.1f} MiB"
+            if size:
+                label += f" / {size / 1048576:.1f} MiB"
+            report(0.08 * min(1, received / size) if size else 0, label)
+
     # Let yt-dlp choose clients appropriate to this release and installed runtimes.
     opts = {
         "format": "bestaudio/best",
@@ -15,6 +25,7 @@ def download_youtube_audio(url: str, force=False) -> dict:
         "quiet": True,
         "overwrites": force,
         "noplaylist": True,
+        "progress_hooks": [progress_hook],
         "outtmpl": str(AUDIO_DIR / "%(id)s.source.%(ext)s"),
     }
     legacy = {"youtube": {"player_client": ["android", "ios", "mweb", "web"]}}
@@ -79,7 +90,7 @@ def convert_to_wav(source_file: Path, video_id: str) -> Path:
 
 
 def run_transcription(
-    audio_path: Path, model_size="large-v3-turbo", device=None, compute_type=None
+    audio_path: Path, model_size="large-v3-turbo", device=None, compute_type=None, language=None
 ):
     try:
         import torch
@@ -93,11 +104,30 @@ def run_transcription(
     if compute_type is None:
         compute_type = "float16" if device == "cuda" else "int8"
 
-    model = WhisperModel(model_size, device=device, compute_type=compute_type)
-    segments, info = model.transcribe(str(audio_path), vad_filter=True, beam_size=5)
+    from whisper_server.model_download import model_path
+
+    with step("檢查或下載本機 Whisper 模型"):
+        folder = model_path(model_size, download_reporter(0.14))
+    with step("載入本機 Whisper 模型"):
+        model = WhisperModel(folder, device=device, compute_type=compute_type)
+    with step("本機語音偵測與轉錄"):
+        return infer(model, audio_path, language)
+
+
+def infer(model, audio_path, language):
+    report(0.18, "語音偵測與轉錄")
+    segments, info = model.transcribe(
+        str(audio_path), vad_filter=True, beam_size=5, language=language, task="transcribe"
+    )
 
     results = []
     for seg in segments:
+        if info.duration:
+            fraction = min(1, seg.end / info.duration)
+            report(
+                0.18 + 0.16 * fraction,
+                f"本機轉錄 {fraction:.0%} · {seg.end:.0f}/{info.duration:.0f} 秒",
+            )
         text = seg.text.strip()
         if text:
             results.append(

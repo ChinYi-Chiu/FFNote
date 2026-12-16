@@ -7,13 +7,16 @@ from pathlib import Path
 from uuid import uuid4
 
 from core.config import AUDIO_DIR, OUTPUT_DIR
+from core.timing import step
 from core.transcript import Track
 
 
+@step("寫入執行紀錄")
 def record(pipeline):
     path = pipeline.root / f"run-{uuid4().hex}.json"
     data = {
         "source": pipeline.source,
+        "timing": pipeline.timing.name if pipeline.timing else None,
         "whisper": pipeline.whisper_name,
         "audio": Path(pipeline.audio[pipeline.source]).name
         if pipeline.source in pipeline.audio
@@ -119,6 +122,8 @@ def restore(pipeline, selection=None, upload=None):
         raise ValueError("找不到原始逐字稿")
     for name, segments in tracks.items():
         pipeline.active[name] = pipeline.track(name, uuid4().hex, segments)
+    if data.get("timing") and re.fullmatch(r"timing-[a-f0-9]{32}\.jsonl", data["timing"]):
+        pipeline.timing = path.parent / data["timing"]
     pipeline.source = data.get("source", "")
     audio = AUDIO_DIR / Path(data.get("audio", "")).name
     if audio.suffix == ".wav" and audio.is_file():

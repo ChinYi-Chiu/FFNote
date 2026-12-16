@@ -6,6 +6,7 @@ from typing import Any
 from requests import HTTPError
 
 from core.ollama import chat
+from core.timing import report, step
 
 DEFAULT_MODEL = "qwen3.5:4b"
 
@@ -158,9 +159,16 @@ def summarize_chunks(
     all_points_text = []
 
     for i, chunk in enumerate(corrected_chunks):
-        note = summarize_single_chunk(
-            chunk, topic=topic, model_name=model_name, prompt=prompt, strict=strict, address=address
-        )
+        report(0.75 + 0.07 * i / len(corrected_chunks), f"分段筆記 {i + 1}/{len(corrected_chunks)}")
+        with step(f"分段筆記 {i + 1}/{len(corrected_chunks)}"):
+            note = summarize_single_chunk(
+                chunk,
+                topic=topic,
+                model_name=model_name,
+                prompt=prompt,
+                strict=strict,
+                address=address,
+            )
         chunk_notes.append(note)
 
         points_str = "\n".join([f"- {p}" for p in note["summary_points"]])
@@ -187,10 +195,11 @@ def summarize_chunks(
     }
 
     try:
-        res = chat(address, payload, 300)
-        final_summary = res.json()["message"]["content"]
-        if strict and not final_summary.strip():
-            raise ValueError("摘要為空")
+        with step("全片摘要"):
+            res = chat(address, payload, 300)
+            final_summary = res.json()["message"]["content"]
+            if strict and not final_summary.strip():
+                raise ValueError("摘要為空")
     except Exception as e:
         if strict:
             raise

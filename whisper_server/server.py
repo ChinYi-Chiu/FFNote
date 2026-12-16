@@ -8,11 +8,18 @@ import subprocess
 import tempfile
 import time
 import wave
+from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Lock, Thread
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+
+if __package__:
+    from .model_download import model_path
+else:
+    from model_download import model_path
 
 MODELS = ("large-v3-turbo", "large-v3", "medium", "small")
 LIMIT = 256 * 1024 * 1024
@@ -48,12 +55,40 @@ def gpu_info():
 
 @app.get("/health")
 def health():
-    return {"models": MODELS, "gpu": gpu_info(), "loaded": loaded, "queued": queue.qsize()}
+    return {
+        "languages": ["auto", "en", "ja"],
+        "models": MODELS,
+        "gpu": gpu_info(),
+        "loaded": loaded,
+        "queued": queue.qsize(),
+    }
 
 
 def unload():
     global model, loaded
     model = loaded = None
+
+
+@contextmanager
+def timed(job, name):
+    start = datetime.now().astimezone().isoformat(timespec="milliseconds")
+    begin = time.monotonic()
+    job.update(detail=name)
+    status = "完成"
+    try:
+        yield
+    except Exception:
+        status = "失敗"
+        raise
+    finally:
+        row = {
+            "step": name,
+            "start": start,
+            "end": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            "seconds": round(time.monotonic() - begin, 4),
+            "status": status,
+        }
+        job["timings"] = [*job.get("timings", []), row]
 
 
 def transcribe(path, name, job):
@@ -62,9 +97,19 @@ def transcribe(path, name, job):
 
     if name != loaded:
         unload()
-        model = WhisperModel(name, device="cuda", compute_type="float16", num_workers=1)
+        with timed(job, "檢查或下載模型"):
+            folder = model_path(name, lambda text: job.update(detail=text))
+        with timed(job, "載入模型至 GPU"):
+            model = WhisperModel(folder, device="cuda", compute_type="float16", num_workers=1)
         loaded = name
-    segments, info = model.transcribe(str(path), vad_filter=True, beam_size=5)
+    with timed(job, "語音偵測與轉錄"):
+        return infer(path, job)
+
+
+def infer(path, job):
+    segments, info = model.transcribe(
+        str(path), vad_filter=True, beam_size=5, language=job.get("language"), task="transcribe"
+    )
     out = []
     started = time.monotonic()
     for seg in segments:
@@ -124,7 +169,9 @@ Thread(target=worker, daemon=True).start()
 
 
 @app.post("/jobs")
-async def submit(request: Request, model: str, force: bool = False):
+async def submit(request: Request, model: str, force: bool = False, language: str = "auto"):
+    if language not in ("auto", "en", "ja"):
+        raise HTTPException(400, "不支援的辨識語言")
     if model not in MODELS:
         raise HTTPException(400, "不支援的模型")
     checksum = hashlib.sha256()
@@ -147,7 +194,7 @@ async def submit(request: Request, model: str, force: bool = False):
                     raise HTTPException(400, "需要 16 kHz 單聲道 PCM16 WAV")
         except (wave.Error, EOFError) as exc:
             raise HTTPException(400, "無效 WAV") from exc
-        key = (model, checksum.hexdigest())
+        key = (model, language, checksum.hexdigest())
         expire()
         with lock:
             if not force:
@@ -157,7 +204,12 @@ async def submit(request: Request, model: str, force: bool = False):
             if queue.full() or len(jobs) >= 256:
                 raise HTTPException(503, "佇列已滿，請稍後再試")
             token = secrets.token_hex(16)
-            jobs[token] = {"key": key, "state": "queued", "progress": 0}
+            jobs[token] = {
+                "key": key,
+                "language": None if language == "auto" else language,
+                "state": "queued",
+                "progress": 0,
+            }
             queue.put_nowait((path, model, jobs[token]))
             path = None
             return {"id": token, "cached": False}

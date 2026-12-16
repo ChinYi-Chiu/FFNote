@@ -1,3 +1,4 @@
+import json
 from base64 import b64encode
 from functools import partial
 
@@ -6,9 +7,10 @@ import gradio as gr
 from core.corrector import get_ollama_models
 from core.notes_export import SCOPES, render_pdf, select_notes
 from core.ollama import list_models, normalize_endpoint
-from core.pipeline import OFFLINE, STAGES, Pipeline, Settings
+from core.pipeline import OFFLINE, SCRIPTS, STAGES, Pipeline, Settings
 from core.remote_whisper import check_server
 from core.runs import available, restore, restore_visible
+from core.timing import display
 
 ROLES = ["通用", "電子工程師", "音樂家", "醫學講師", "軟體工程師"]
 PROMPTS = {
@@ -164,6 +166,7 @@ def start(
         f"執行完成 · {STAGES[stage]}",
         refresh_runs(),
         stage,
+        display(pipeline.timing),
     )
 
 
@@ -171,13 +174,13 @@ def update_notes(pipeline, corrected, translated, address, progress=gr.Progress(
     try:
         save(pipeline, "corrected", corrected)
         if not pipeline or not pipeline.dirty:
-            return gr.skip(), gr.skip()
+            return gr.skip(), gr.skip(), gr.skip()
         save(pipeline, "translated", translated)
         if normalize_endpoint(address) != pipeline.settings.address:
             gr.Warning("已暫存修改。Ollama 位址已變更，請檢查模型並按開始以更新筆記與翻譯。")
-            return gr.skip(), gr.skip()
+            return gr.skip(), gr.skip(), gr.skip()
         pipeline.downstream(progress, gr.Warning)
-        return pipeline.summary, pipeline.text("translated")
+        return pipeline.summary, pipeline.text("translated"), display(pipeline.timing)
     except ValueError as exc:
         raise gr.Error(str(exc)) from exc
 
@@ -229,12 +232,13 @@ def load_run(selection, upload, address, current):
         pipeline.settings.topic,
         pipeline.whisper_name,
         pipeline.settings.script,
-        "correct_only",
+        "downstream" if SCRIPTS[pipeline.settings.script] else "correct_only",
         *(pipeline.text(name) for name in TRACKS),
         pipeline.diff,
         pipeline.summary,
         None,
-        "已載入原稿，預設只重新校正。請確認目前的 Ollama 模型。",
+        "已載入原稿，請確認執行起點與 Ollama 模型。",
+        display(pipeline.timing),
     )
 
 
@@ -283,6 +287,69 @@ def editor(name, label):
         return box, undo, redo, download
 
 
+LOAD_PREFERENCES = """
+() => {
+    try { return [localStorage.getItem("ffnote.preferences.v1") || "{}"]; }
+    catch { return ["{}"]; }
+}
+"""
+
+SAVE_PREFERENCE = """
+(value) => {
+    const key = "FIELD_NAME";
+    if (value == null) return;
+    try {
+        const saved = JSON.parse(localStorage.getItem("ffnote.preferences.v1") || "{}");
+        if (key === "address" || key === "whisper_address") {
+            if (/[@?#]/.test(value)) value = "";
+        }
+        saved[key] = value;
+        localStorage.setItem("ffnote.preferences.v1", JSON.stringify(saved));
+    } catch { console.warn("無法保存 FFNote 偏好"); }
+}
+"""
+
+
+def restore_preferences(raw):
+    try:
+        data = json.loads(raw or "{}")
+    except (ValueError, TypeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    values = {}
+    for key, field in preferences.items():
+        default = field.value
+        value = data.get(key, default)
+        if key == "model":
+            values[key] = value if isinstance(value, str) else None
+        elif isinstance(default, bool):
+            values[key] = value if isinstance(value, bool) else default
+        elif isinstance(value, str) and (
+            key not in ("whisper", "script", "mode", "preset_role", "preset_prompt")
+            or value in [option[1] for option in field.choices]
+        ):
+            values[key] = value
+        else:
+            values[key] = default
+    address = values["address"].strip()
+    current = values["model"]
+    if address:
+        values["model"] = gr.update(choices=[current] if current else [], value=current)
+        status = "已還原上次位址，請按「檢查模型」確認連線。"
+        checked = None
+    else:
+        values["model"], status, checked = refresh_model("", current)
+    advanced = values["mode"] == "進階版"
+    return (
+        *values.values(),
+        status,
+        checked,
+        gr.update(visible=not advanced),
+        gr.update(visible=advanced),
+    )
+
+
 # Serialize file edits and node changes, including events from different controls.
 QUEUE = {"concurrency_id": "pipeline", "concurrency_limit": 1}
 with gr.Blocks(title="FFNote") as demo:
@@ -310,7 +377,12 @@ with gr.Blocks(title="FFNote") as demo:
                     value="large-v3-turbo",
                     label="Whisper 模型",
                 )
-                script = gr.Radio(["繁體中文", "簡體中文"], value="繁體中文", label="逐字稿")
+                script = gr.Radio(
+                    list(SCRIPTS),
+                    value="繁體中文",
+                    label="逐字稿語言",
+                    info="英文與日文指定原音辨識，翻譯請另勾選。中文同音校正僅適用於繁簡中文。",
+                )
             with gr.Accordion("Whisper 伺服器（留空使用本機）", open=False):
                 whisper_address = gr.Textbox(
                     label="Whisper API 位址",
@@ -361,9 +433,14 @@ with gr.Blocks(title="FFNote") as demo:
                 info="從校正或後續步驟開始時使用畫面上的稿件，忽略影片欄位。指定單一步驟時會強制執行該步驟。",
             )
             submit = gr.Button("依選定起點執行", variant="primary")
+            gr.Markdown("進度條表示流程位置。實際處理量與已用時間請看進度文字。")
         with gr.Column(scale=3):
             with gr.Tabs():
                 editors = {name: editor(name, label) for name, label in TRACKS.items()}
+                with gr.Tab("執行計時"):
+                    timings = gr.Textbox(
+                        label="步驟、狀態、耗時與起訖時間", lines=16, interactive=False
+                    )
                 with gr.Tab("修正紀錄"):
                     diff = gr.Textbox(label="差異", lines=12, interactive=False)
                 with gr.Tab("全片重點筆記"):
@@ -382,9 +459,38 @@ with gr.Blocks(title="FFNote") as demo:
 
     boxes = [item[0] for item in editors.values()]
     model_outputs = [model, connection, checked]
-    address.change(address_changed, address, model_outputs, show_progress="hidden")
+    address.input(address_changed, address, model_outputs, show_progress="hidden")
     refresh.click(refresh_model, [address, model], model_outputs)
-    demo.load(refresh_model, [address, model], model_outputs)
+    # Keep preferences scoped to this browser and origin. Never include input media or tokens.
+    preferences = {
+        "whisper": whisper,
+        "script": script,
+        "whisper_address": whisper_address,
+        "address": address,
+        "model": model,
+        "correct": correct,
+        "summarize": summarize,
+        "translate": translate,
+        "target": target,
+        "mode": mode,
+        "preset_role": preset_role,
+        "preset_prompt": preset_prompt,
+        "custom_role": custom_role,
+        "custom_prompt": custom_prompt,
+    }
+    stored = gr.Textbox(visible=False)
+    demo.load(
+        restore_preferences,
+        stored,
+        [*preferences.values(), connection, checked, simple, advanced],
+        js=LOAD_PREFERENCES,
+        show_progress="hidden",
+    )
+    for key, field in preferences.items():
+        field.change(None, field, None, js=SAVE_PREFERENCE.replace("FIELD_NAME", key), queue=False)
+    gr.Markdown(
+        "此瀏覽器會記住語言、模型、API 位址與提示詞等偏好。影片來源、主題與 Token 不作為預設值。"
+    )
     demo.load(refresh_runs, None, runs)
     reload_runs.click(refresh_runs, None, runs)
     load_outputs = [
@@ -399,6 +505,7 @@ with gr.Blocks(title="FFNote") as demo:
         summary,
         file,
         status,
+        timings,
     ]
     load.click(
         lambda selection, a, m: load_run(selection, None, a, m),
@@ -442,7 +549,7 @@ with gr.Blocks(title="FFNote") as demo:
             target,
             *boxes,
         ],
-        [session, *boxes, diff, summary, file, status, runs, stage],
+        [session, *boxes, diff, summary, file, status, runs, stage, timings],
         **QUEUE,
     )
     for name, (box, undo, redo, download) in editors.items():
@@ -458,10 +565,15 @@ with gr.Blocks(title="FFNote") as demo:
             event = button.click(partial(history, name, action), [session, box], box, **QUEUE)
             if name == "corrected":
                 event.then(
-                    update_notes, [session, *boxes[1:], address], [summary, boxes[2]], **QUEUE
+                    update_notes,
+                    [session, *boxes[1:], address],
+                    [summary, boxes[2], timings],
+                    **QUEUE,
                 )
         download.click(partial(export, name), [session, box], file, **QUEUE)
-    boxes[1].blur(update_notes, [session, *boxes[1:], address], [summary, boxes[2]], **QUEUE)
+    boxes[1].blur(
+        update_notes, [session, *boxes[1:], address], [summary, boxes[2], timings], **QUEUE
+    )
 
     # Hidden trigger retains the named Gradio API and its original input order.
     gr.Button(visible=False).click(

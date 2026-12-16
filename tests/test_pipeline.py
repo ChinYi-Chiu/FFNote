@@ -45,6 +45,38 @@ class PipelineTest(unittest.TestCase):
     def run_pipeline(self, **kwargs):
         self.p.run(self.url, "small", replace(self.options, **kwargs), Mock(), self.warn)
 
+    def test_languages_and_timing(self):
+        self.segments[0]["text"] = "国の科学と身体"
+        for script in ["日文", "英文", "繁體中文", "簡體中文", "日文"]:
+            self.run_pipeline(script=script)
+        self.assertIn("国の科学と身体", self.p.text("raw"))
+        self.assertEqual(
+            [call.kwargs["language"] for call in self.whisper.call_args_list], ["ja", "en", None]
+        )
+        self.download.assert_called_once()
+        log = self.p.timing.read_text(encoding="utf8")
+        self.assertNotIn(self.url, log)
+        rows = [json.loads(line) for line in log.splitlines()]
+        self.assertEqual(rows[-1]["step"], "總計")
+        self.assertEqual(rows[-1]["status"], "完成")
+        self.assertTrue(
+            any(row["step"] == "Whisper 轉錄" and row["status"] == "快取" for row in rows)
+        )
+        for row in rows:
+            if row["status"] != "開始":
+                self.assertGreaterEqual(row["seconds"], 0)
+                self.assertIn("start", row)
+                self.assertIn("end", row)
+
+    def test_failed_timing(self):
+        self.whisper.side_effect = ValueError("failed")
+        with self.assertRaises(ValueError):
+            self.run_pipeline()
+        rows = [json.loads(line) for line in self.p.timing.read_text(encoding="utf8").splitlines()]
+        self.assertEqual(
+            [row["step"] for row in rows if row["status"] == "失敗"], ["Whisper 轉錄", "總計"]
+        )
+
     def test_tracks_and_srt(self):
         self.run_pipeline()
         self.assertIn("必點項目", self.p.text("corrected"))

@@ -2,6 +2,12 @@
 
 適合單張 Titan RTX（24 GB 顯存）。服務使用 CUDA FP16，一次只執行一個任務，不會在 CUDA 失敗時靜默切換 CPU。與直接安裝的 Ollama 分開執行，不需要 Docker，也不需要修改 Ollama。
 
+## 更新辨識語言與進度回報
+
+停止舊服務，更新同一資料夾的 `server.py` 和 `model_download.py`，保留原有的 .venv、啟動環境變數與模型快取。用原服務帳號執行 `bash start.sh`。確認 `/health` 回傳的 languages 包含 auto、en、ja。舊客戶端不傳 language 時沿用 auto。
+
+`POST /jobs?model=small&language=ja` 可指定日文，英文使用 en。快取會區分語言。查詢任務的 detail 會回報下載、載入及辨識狀態，timings 會列出已結束的模型準備、GPU 載入及推論步驟。已在 GPU 的模型會跳過下載和載入。下載細節依 Hugging Face 套件版本及傳輸方式而異。
+
 ## 安裝與啟動
 
 把整個 `whisper_server` 資料夾放在 Ubuntu 主機，使用一般使用者執行。建議 Ubuntu 22.04 或 24.04、Python 3.10 至 3.12，先確認 NVIDIA 驅動支援 CUDA 12，且 `nvidia-smi` 看得到 Titan RTX。安裝腳本會在獨立的虛擬環境安裝 CUDA 12 的 cuBLAS、cuDNN 9 和 Faster-Whisper。

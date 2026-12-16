@@ -8,6 +8,8 @@ from urllib.parse import urlencode, urlsplit
 
 import requests
 
+from core.timing import remote_timings, step
+
 
 def endpoint(address):
     address = address.strip().rstrip("/")
@@ -121,19 +123,46 @@ def wav_parts(wav):
             start = end
 
 
-def submit_part(session, part, address, token, name, force, progress):
-    with part.open("rb") as f:
+class AudioUpload:
+    """Stream with Content-Length. Count bytes handed to the HTTP transport."""
+
+    def __init__(self, stream, size, progress):
+        self.stream = stream
+        self.size = size
+        self.progress = progress
+
+    def __len__(self):
+        return self.size
+
+    def __iter__(self):
+        last = 0
+        while block := self.stream.read(256 * 1024):
+            yield block
+            sent = self.stream.tell()
+            if time.monotonic() - last >= 0.5 or sent == self.size:
+                last = time.monotonic()
+                self.progress(
+                    0.2,
+                    desc=f"上傳音訊 · 已送出 {sent / 1048576:.1f} / {self.size / 1048576:.1f} MiB",
+                )
+
+
+def submit_part(session, part, address, token, name, force, progress, language=None):
+    with step("上傳音訊"), part.open("rb") as f:
         job = request(
             address,
             token,
-            "/jobs?" + urlencode({"model": name, "force": force}),
-            f,
+            "/jobs?" + urlencode({"model": name, "force": force, "language": language or "auto"}),
+            AudioUpload(f, part.stat().st_size, progress),
             session=session,
             timeout=(10, 180),
         )
     if not job.get("id"):
         raise WhisperError("Whisper 未回傳任務編號")
-    return poll_job(session, address, token, job["id"], progress)
+    with step("遠端任務（含排隊）", "快取或共用" if job.get("cached") else "完成"):
+        return poll_job(
+            session, address, token, job["id"], progress, cached=job.get("cached", False)
+        )
 
 
 def part_progress(progress, index, begin, end):
@@ -144,30 +173,36 @@ def part_progress(progress, index, begin, end):
     return report
 
 
-def remote_transcribe(path, name, address, token, progress, force=False):
+def remote_transcribe(path, name, address, token, progress, force=False, language=None):
     with requests.Session() as session, tempfile.TemporaryDirectory() as tmp:
+        if language:
+            with step("確認遠端辨識語言"):
+                health = request(address, token, "/health", session=session)
+            if language not in health.get("languages", []):
+                raise WhisperError("此遠端服務尚未支援指定辨識語言，請更新並重啟 whisper_server。")
         wav = Path(tmp) / "audio.wav"
         progress(0.14, desc="準備遠端轉錄音訊")
         try:
-            subprocess.run(
-                [
-                    "ffmpeg",
-                    "-nostdin",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    str(path),
-                    "-vn",
-                    "-ac",
-                    "1",
-                    "-ar",
-                    "16000",
-                    "-c:a",
-                    "pcm_s16le",
-                    str(wav),
-                ],
-                check=True,
-            )
+            with step("遠端音訊轉換"):
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-nostdin",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        str(path),
+                        "-vn",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        "16000",
+                        "-c:a",
+                        "pcm_s16le",
+                        str(wav),
+                    ],
+                    check=True,
+                )
         except (OSError, subprocess.CalledProcessError) as exc:
             raise ValueError("FFmpeg 無法轉換音訊，請檢查輸入檔。") from exc
         output = []
@@ -176,7 +211,17 @@ def remote_transcribe(path, name, address, token, progress, force=False):
             report = part_progress(progress, index, begin, end)
             report(0.2, desc="上傳音訊至 Whisper")
             try:
-                cues = submit_part(session, part, address, token, name, force, report)
+                with step(f"遠端轉錄第 {index} 段"):
+                    cues = submit_part(
+                        session,
+                        part,
+                        address,
+                        token,
+                        name,
+                        force,
+                        report,
+                        **({"language": language} if language else {}),
+                    )
             except ValueError as exc:
                 raise WhisperError(
                     f"音訊第 {index} 段（起點 {start / RATE:.2f} 秒）：{exc}"
@@ -194,7 +239,7 @@ def remote_transcribe(path, name, address, token, progress, force=False):
         return output
 
 
-def poll_job(session, address, token, job_id, progress):
+def poll_job(session, address, token, job_id, progress, cached=False):
     delays = (2, 4, 8, 15, 20, 30)
     failures = 0
     fraction = 0
@@ -218,6 +263,8 @@ def poll_job(session, address, token, job_id, progress):
             continue
         failures = 0
         state = result.get("state")
+        if state in ("done", "error") and not cached:
+            remote_timings(result.get("timings"))
         if state == "done":
             segments = result.get("segments")
             if not isinstance(segments, list):
@@ -238,7 +285,7 @@ def poll_job(session, address, token, job_id, progress):
         if state not in ("running", "queued"):
             raise ValueError(result.get("error", "無效的 Whisper 任務狀態"))
         fraction = result.get("progress", 0)
-        desc = "等待 GPU" if state == "queued" else "載入模型或辨識中"
+        desc = "等待 GPU" if state == "queued" else result.get("detail", "載入模型或辨識中")
         if fraction:
             desc = f"Whisper {fraction:.0%} · {result['seconds']}/{result['duration']} 秒 · 約剩 {result['eta']} 秒"
         progress(0.2 + 0.14 * fraction, desc=desc)
