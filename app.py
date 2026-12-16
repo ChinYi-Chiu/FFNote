@@ -5,11 +5,14 @@ from functools import partial
 import gradio as gr
 
 from core.corrector import get_ollama_models
+from core.library import Library, synthesize
 from core.notes_export import SCOPES, render_pdf, select_notes
 from core.ollama import list_models, normalize_endpoint
 from core.pipeline import OFFLINE, SCRIPTS, STAGES, Pipeline, Settings
 from core.remote_whisper import check_server
 from core.runs import available, restore, restore_visible
+from core.series import playlist, run_series
+from core.speakers import names
 from core.timing import display
 
 ROLES = ["通用", "電子工程師", "音樂家", "醫學講師", "軟體工程師"]
@@ -96,6 +99,58 @@ def autosave(name, pipeline, text):
     return "已暫存" if pipeline and name in pipeline.active else ""
 
 
+def make_settings(
+    stage,
+    whisper_address,
+    topic,
+    whisper,
+    model,
+    address,
+    checked,
+    script,
+    correct,
+    summarize,
+    mode,
+    preset_role,
+    custom_role,
+    preset_prompt,
+    custom_prompt,
+    translate,
+    target,
+    detect,
+    speaker_names,
+):
+    advanced = mode == "進階版"
+    role = custom_role.strip() if advanced else preset_role
+    if advanced and (len(role) > 60 or len(role.splitlines()) > 1):
+        raise gr.Error("校正角色請使用 60 字以內的單行領域名稱。")
+    if stage == "correct_only":
+        translate = False
+        summarize = False
+    if stage == "translation":
+        translate = True
+    if translate and not (target or "").strip():
+        raise gr.Error("請填寫翻譯語言。")
+    prompt = custom_prompt.strip() if advanced else PROMPTS[preset_prompt]
+    try:
+        speakers = names(speaker_names) if detect else ()
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+    return Settings(
+        topic,
+        model,
+        script,
+        correct,
+        summarize,
+        role,
+        prompt,
+        target if translate else "",
+        address=checked_endpoint(address, checked),
+        whisper_address=whisper_address.strip(),
+        speakers=speakers,
+    )
+
+
 def start(
     pipeline,
     stage,
@@ -117,6 +172,8 @@ def start(
     custom_prompt,
     translate,
     target,
+    detect,
+    speaker_names,
     raw,
     corrected,
     translated,
@@ -127,29 +184,26 @@ def start(
         stage = restore_visible(pipeline, raw, corrected, translated, source, whisper, stage)
     except ValueError as exc:
         raise gr.Error(f"無法還原畫面原稿：{exc}") from exc
-    advanced = mode == "進階版"
-    role = custom_role.strip() if advanced else preset_role
-    if advanced and (len(role) > 60 or len(role.splitlines()) > 1):
-        raise gr.Error("校正角色請使用 60 字以內的單行領域名稱。")
-    if stage == "correct_only":
-        translate = False
-        summarize = False
-    if stage == "translation":
-        translate = True
-    if translate and not (target or "").strip():
-        raise gr.Error("請填寫翻譯語言。")
-    prompt = custom_prompt.strip() if advanced else PROMPTS[preset_prompt]
-    settings = Settings(
+    settings = make_settings(
+        stage,
+        whisper_address,
         topic,
+        whisper,
         model,
+        address,
+        checked,
         script,
         correct,
         summarize,
-        role,
-        prompt,
-        target if translate else "",
-        address=checked_endpoint(address, checked),
-        whisper_address=whisper_address.strip(),
+        mode,
+        preset_role,
+        custom_role,
+        preset_prompt,
+        custom_prompt,
+        translate,
+        target,
+        detect,
+        speaker_names,
     )
     try:
         for name, text in zip(TRACKS, (raw, corrected, translated)):
@@ -350,6 +404,141 @@ def restore_preferences(raw):
     )
 
 
+library = Library()
+ALL = "全部資料夾"
+
+
+def refresh_library(selected=ALL):
+    folders, choices = library.index(None if selected == ALL else selected)
+    return (
+        gr.update(choices=[ALL, *folders], value=selected if selected in folders else ALL),
+        gr.update(choices=choices, value=[]),
+        gr.update(choices=folders),
+        gr.update(choices=folders),
+    )
+
+
+def save_bookmark(folder, title, body):
+    try:
+        library.save(folder, title, body)
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+    return (*refresh_library(folder.strip()), f"已收藏「{title}」到「{folder}」。")
+
+
+def move_bookmarks(keys, folder):
+    try:
+        library.move(keys, folder)
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+    return (*refresh_library(folder.strip()), f"已移動 {len(keys)} 份筆記。")
+
+
+def open_bookmark(keys):
+    if not keys or len(keys) != 1:
+        raise gr.Error("請只勾選一份筆記來閱讀。")
+    return library.read(keys)[0]
+
+
+def merge_bookmarks(keys, title, address, checked, model, progress=gr.Progress()):  # noqa: B008
+    endpoint = checked_endpoint(address, checked)
+    try:
+        items = library.read(keys)
+        if len(items) < 2:
+            raise ValueError("請至少勾選兩份筆記。")
+        return title, synthesize(items, title, endpoint, model, progress)
+    except Exception as exc:
+        raise gr.Error(f"彙整失敗 · {exc}") from exc
+
+
+def batch(
+    lines,
+    collect,
+    folder,
+    combine,
+    title,
+    whisper_address,
+    token,
+    topic,
+    whisper,
+    model,
+    address,
+    checked,
+    script,
+    correct,
+    summarize,
+    mode,
+    preset_role,
+    custom_role,
+    preset_prompt,
+    custom_prompt,
+    translate,
+    target,
+    detect,
+    speaker_names,
+    progress=gr.Progress(),  # noqa: B008
+):
+    settings = make_settings(
+        "auto",
+        whisper_address,
+        topic,
+        whisper,
+        model,
+        address,
+        checked,
+        script,
+        correct,
+        summarize,
+        mode,
+        preset_role,
+        custom_role,
+        preset_prompt,
+        custom_prompt,
+        translate,
+        target,
+        detect,
+        speaker_names,
+    )
+    if collect and not (folder or "").strip():
+        raise gr.Error("請輸入收藏用的資料夾名稱。")
+    try:
+        yield from run_series(
+            lines,
+            whisper,
+            token,
+            settings,
+            folder.strip() if collect else "",
+            combine,
+            title,
+            library,
+            progress,
+        )
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+
+
+def batch_options(enabled):
+    return [
+        gr.update(interactive=enabled, **({} if enabled else {"value": False})) for _ in range(2)
+    ]
+
+
+def expand_list(url):
+    try:
+        return playlist(url)
+    except Exception as exc:
+        raise gr.Error(f"無法讀取播放清單 · {exc}") from exc
+
+
+def download_buttons(body):
+    with gr.Row():
+        for label, ext in [("下載 PDF", "pdf"), ("下載 Markdown（MD）", "md")]:
+            data = gr.JSON(visible=False)
+            gr.Button(label).click(
+                partial(export_notes, ext, scope="整份輸出"), body, data
+            ).success(None, data, None, js=DOWNLOAD_NOTES)
+
+
 # Serialize file edits and node changes, including events from different controls.
 QUEUE = {"concurrency_id": "pipeline", "concurrency_limit": 1}
 with gr.Blocks(title="FFNote") as demo:
@@ -426,6 +615,13 @@ with gr.Blocks(title="FFNote") as demo:
                     mode,
                     [simple, advanced],
                 )
+            with gr.Accordion("講者辨識（實驗）", open=False):
+                detect = gr.Checkbox(False, label="依聲音分組")
+                speaker_names = gr.Textbox(
+                    value="講者一,講者二",
+                    label="依首次發言順序填入 2–6 個名稱，以逗號分隔",
+                    info="每部影片獨立分組。可能認錯，請核對原稿中的【名稱】。",
+                )
             stage = gr.Dropdown(
                 [(label, key) for key, label in STAGES.items()],
                 value="auto",
@@ -454,9 +650,132 @@ with gr.Blocks(title="FFNote") as demo:
                         button.click(
                             partial(export_notes, ext), [summary, scope], download_data
                         ).success(None, download_data, None, js=DOWNLOAD_NOTES)
+                with gr.Tab("書籤"):
+                    gr.Markdown(
+                        "先載入有筆記的歷史紀錄，或完成單片轉錄。輸入新資料夾名稱即可建立分類。"
+                    )
+                    folder = gr.Dropdown(
+                        [],
+                        value="我的筆記",
+                        allow_custom_value=True,
+                        interactive=True,
+                        label="存入或移至資料夾",
+                    )
+                    bookmark_title = gr.Textbox(
+                        label="單片書籤標題", placeholder="留空時沿用影片名稱或主題"
+                    )
+                    add = gr.Button("收藏目前的全片筆記", variant="primary")
+                    book_status = gr.Markdown()
+                    with gr.Row():
+                        browse = gr.Dropdown([ALL], value=ALL, label="瀏覽資料夾", interactive=True)
+                        reload_books = gr.Button("更新書籤")
+                    picks = gr.CheckboxGroup(
+                        [], label="勾選筆記（可在全部資料夾跨類別勾選）", interactive=True
+                    )
+                    with gr.Row():
+                        view = gr.Button("閱讀選取的筆記")
+                        move = gr.Button("移到指定資料夾")
+                    combined_title = gr.Textbox(
+                        label="筆記標題", value="主題總筆記", interactive=True
+                    )
+                    with gr.Row():
+                        merge = gr.Button("將勾選項目彙整為總筆記", variant="primary")
+                        keep = gr.Button("收藏下方筆記")
+                    preview = gr.Markdown()
+                    download_buttons(preview)
+                with gr.Tab("系列批次"):
+                    gr.Markdown(
+                        "沿用左側模型、語言、提示詞與處理選項。每部從轉錄開始，單片的執行起點不影響這裡。"
+                    )
+                    list_url = gr.Textbox(label="YouTube 播放清單網址（選填）")
+                    expand = gr.Button("展開清單並取代下方內容")
+                    lines = gr.Textbox(
+                        label="影片網址或本機路徑，每行一部", lines=7, interactive=True
+                    )
+                    collect = gr.Checkbox(label="自動收藏每部筆記及產生的總筆記", interactive=True)
+                    batch_folder = gr.Dropdown(
+                        [],
+                        value="系列筆記",
+                        allow_custom_value=True,
+                        interactive=True,
+                        label="系列資料夾（可直接輸入新名稱）",
+                    )
+                    combine = gr.Checkbox(label="完成後產生系列總筆記", interactive=True)
+                    series_title = gr.Textbox(label="系列總筆記標題", value="系列總筆記")
+                    launch = gr.Button("開始批次處理", variant="primary")
+                    batch_log = gr.Textbox(label="批次進度與結果", lines=8, interactive=False)
+                    series_body = gr.Markdown()
+                    download_buttons(series_body)
             status = gr.Markdown()
             file = gr.File(label="最新匯出（修改後請重新匯出）", interactive=False)
 
+    book_outputs = [browse, picks, folder, batch_folder]
+    demo.load(refresh_library, None, book_outputs)
+    reload_books.click(refresh_library, None, book_outputs)
+    browse.input(refresh_library, browse, book_outputs)
+    add.click(
+        lambda f, t, b, p: save_bookmark(
+            f,
+            t.strip()
+            or (p.media_title or p.settings.topic or p.source if p else "")
+            or "未命名筆記",
+            b,
+        ),
+        [folder, bookmark_title, summary, session],
+        [*book_outputs, book_status],
+        **QUEUE,
+    )
+    move.click(move_bookmarks, [picks, folder], [*book_outputs, book_status], **QUEUE)
+    view.click(open_bookmark, picks, [combined_title, preview])
+    merge.click(
+        merge_bookmarks,
+        [picks, combined_title, address, checked, model],
+        [combined_title, preview],
+        **QUEUE,
+    )
+    keep.click(
+        save_bookmark, [folder, combined_title, preview], [*book_outputs, book_status], **QUEUE
+    )
+    expand.click(expand_list, list_url, lines)
+    summarize.change(batch_options, summarize, [collect, combine])
+    launch.click(
+        lambda m, a, c: preflight(m, a, c, "auto"), [model, address, checked], warning
+    ).success(
+        lambda msg: msg,
+        warning,
+        warning,
+        js="(msg) => { if (msg) window.alert(msg); return [msg]; }",
+    ).success(
+        batch,
+        [
+            lines,
+            collect,
+            batch_folder,
+            combine,
+            series_title,
+            whisper_address,
+            token,
+            topic,
+            whisper,
+            model,
+            address,
+            checked,
+            script,
+            correct,
+            summarize,
+            mode,
+            preset_role,
+            custom_role,
+            preset_prompt,
+            custom_prompt,
+            translate,
+            target,
+            detect,
+            speaker_names,
+        ],
+        [batch_log, series_body],
+        **QUEUE,
+    ).then(refresh_runs, None, runs).then(refresh_library, None, book_outputs)
     boxes = [item[0] for item in editors.values()]
     model_outputs = [model, connection, checked]
     address.input(address_changed, address, model_outputs, show_progress="hidden")
@@ -547,6 +866,8 @@ with gr.Blocks(title="FFNote") as demo:
             custom_prompt,
             translate,
             target,
+            detect,
+            speaker_names,
             *boxes,
         ],
         [session, *boxes, diff, summary, file, status, runs, stage, timings],

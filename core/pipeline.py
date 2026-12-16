@@ -1,5 +1,6 @@
 import hashlib
 import json
+import subprocess
 import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
@@ -20,6 +21,7 @@ from core.corrector import (
 from core.ollama import chat
 from core.remote_whisper import remote_transcribe
 from core.runs import record
+from core.speakers import classify, split_label
 from core.summarizer import summarize_chunks
 from core.timing import cached, execution, step
 from core.transcriber import convert_to_wav, download_youtube_audio, run_transcription
@@ -53,6 +55,7 @@ class Settings:
     target: str = ""
     address: str = ""
     whisper_address: str = ""
+    speakers: tuple[str, ...] = ()
 
 
 @lru_cache(maxsize=2)
@@ -96,7 +99,12 @@ def notes(segments, settings):
         build_chunks(segments),
         settings.topic,
         settings.model,
-        prompt=settings.prompt,
+        prompt=settings.prompt
+        + (
+            " 保留【講者】與其發言的對應，不推測未標明的發言人。"
+            if any(s.get("speaker_label") for s in segments)
+            else ""
+        ),
         strict=True,
         address=settings.address,
     )
@@ -119,6 +127,9 @@ class Pipeline:
         self.whisper_name = "large-v3-turbo"
         self.root = Path(tempfile.mkdtemp(dir=root, prefix="session-"))
         self.audio = {}
+        self.titles = {}
+        self.media_title = ""
+        self.voice_cache = {}
         self.whisper = {}
         self.tracks = {}
         self.summaries = {}
@@ -148,15 +159,18 @@ class Pipeline:
                         if stage == "full"
                         else download_youtube_audio(source)
                     )
+                self.titles[media] = info.get("title", "")
                 with step("轉換音訊"):
                     self.audio[media] = convert_to_wav(info["source_file"], info["id"])
             else:
                 cached("下載與轉換音訊")
             path = self.audio[media]
+            self.media_title = self.titles.get(media, "")
         else:
             path = Path(source).expanduser().resolve()
             if not source or not path.is_file():
                 raise ValueError("請輸入有效的本機檔案路徑或 YouTube 網址。")
+            self.media_title = path.stem
             stat = path.stat()
             media = (str(path), stat.st_size, stat.st_mtime_ns)
         language = SCRIPTS[script]
@@ -194,6 +208,27 @@ class Pipeline:
             cached("產生原稿")
         return self.tracks[raw_key]
 
+    def label_speakers(self, raw, source, labels, progress):
+        key = (raw.temp.parent.name, len(labels))
+        if key not in self.voice_cache:
+            with step("辨識講者（實驗）"):
+                self.voice_cache[key] = classify(
+                    self.audio.get(source.strip(), Path(source.strip()).expanduser()),
+                    raw.segments(),
+                    labels,
+                    progress,
+                )
+        assigned = self.voice_cache[key]
+        track_key = digest(("speakers", key, raw.read(), labels))
+        if track_key not in self.tracks:
+            mapping = dict(zip(dict.fromkeys(v for v in assigned if v != "待確認"), labels))
+            cues = [
+                dict(s, speaker_label=True, text=f"【{mapping.get(v, '待確認')}】{s['text']}")
+                for s, v in zip(raw.segments(), assigned, strict=True)
+            ]
+            self.track("raw", track_key, cues)
+        return self.tracks[track_key]
+
     def correct(self, raw, settings, progress, warn, force=False):
         key = digest(
             (
@@ -208,6 +243,9 @@ class Pipeline:
         )
         if force or key not in self.tracks:
             segments = raw.segments()
+            labels = {}
+            for s in segments:
+                labels[s["id"]], s["text"] = split_label(s)
             batches = list(subtitle_batches(segments))
             changes = {}
             for i, batch in enumerate(batches):
@@ -234,7 +272,7 @@ class Pipeline:
             for s in segments:
                 candidate = changes.get(str(s["id"]), s["text"])
                 text = validate_correction(s["text"], convert_text(candidate, settings.script))
-                output.append(dict(s, text=text))
+                output.append(dict(s, text=labels[s["id"]] + text))
             self.track("corrected", key, output)
         else:
             cached("校正結果")
@@ -269,6 +307,11 @@ class Pipeline:
             raw = self.transcribe(
                 source, whisper, settings.script, progress, settings.whisper_address, token, stage
             )
+            if settings.speakers:
+                try:
+                    raw = self.label_speakers(raw, source, settings.speakers, progress)
+                except (ImportError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                    warn(f"講者辨識失敗，保留無標記原稿 · {exc}")
             self.source = source
             self.whisper_name = whisper
         self.active = {"raw": raw}
@@ -350,14 +393,13 @@ class Pipeline:
                                 0.85 + 0.14 * i / len(segments),
                                 desc=f"翻譯 {i + 1}/{len(segments)}",
                             )
+                            label, words = split_label(s)
                             text = (
-                                translate(
-                                    s["text"], settings.model, settings.target, settings.address
-                                )
-                                if s["text"]
+                                translate(words, settings.model, settings.target, settings.address)
+                                if words
                                 else ""
                             )
-                            output.append(dict(s, text=text))
+                            output.append(dict(s, text=label + text))
                         self.track("translated", key, output)
                 else:
                     cached("逐字稿翻譯")

@@ -15,6 +15,7 @@ class Track:
     def __init__(self, directory: Path, name, segments):
         directory.mkdir(parents=True, exist_ok=True)
         self.name = name
+        self.speaker_labels = any(s.get("speaker_label") for s in segments)
         self.times = [(s["start"], s["end"]) for s in segments]
         self.labels = [f"[{a:.1f}s -> {b:.1f}s]" for a, b in self.times]
         self.temp = directory / f"{name}.temp.txt"
@@ -52,7 +53,13 @@ class Track:
 
     def segments(self):
         return [
-            {"id": i, "start": a, "end": b, "text": text}
+            {
+                "id": i,
+                "start": a,
+                "end": b,
+                "text": text,
+                **({"speaker_label": True} if self.speaker_labels else {}),
+            }
             for i, ((a, b), text) in enumerate(zip(self.times, self.parse(self.read())), 1)
         ]
 

@@ -16,6 +16,7 @@ def record(pipeline):
     path = pipeline.root / f"run-{uuid4().hex}.json"
     data = {
         "source": pipeline.source,
+        "title": pipeline.media_title,
         "timing": pipeline.timing.name if pipeline.timing else None,
         "whisper": pipeline.whisper_name,
         "audio": Path(pipeline.audio[pipeline.source]).name
@@ -41,7 +42,7 @@ def available(root=OUTPUT_DIR):
         try:
             data = json.loads(path.read_text(encoding="utf8"))
             covered.add(path.parent / data["tracks"]["raw"] / "raw.temp.txt")
-            title = data["topic"] or data["source"] or "匯入稿"
+            title = data.get("title") or data["topic"] or data["source"] or "匯入稿"
             choices.append((path, f"{title[:52]} · {data.get('model') or '原稿'}"))
         except (OSError, ValueError, TypeError, KeyError):
             continue
@@ -124,6 +125,7 @@ def restore(pipeline, selection=None, upload=None):
         pipeline.active[name] = pipeline.track(name, uuid4().hex, segments)
     if data.get("timing") and re.fullmatch(r"timing-[a-f0-9]{32}\.jsonl", data["timing"]):
         pipeline.timing = path.parent / data["timing"]
+    pipeline.media_title = data.get("title", "")
     pipeline.source = data.get("source", "")
     audio = AUDIO_DIR / Path(data.get("audio", "")).name
     if audio.suffix == ".wav" and audio.is_file():
