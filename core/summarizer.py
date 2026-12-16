@@ -3,6 +3,8 @@ import json
 import re
 from typing import Any
 
+from requests import HTTPError
+
 from core.ollama import chat
 
 DEFAULT_MODEL = "qwen3.5:4b"
@@ -24,6 +26,8 @@ CHUNK_NOTE_SYSTEM_PROMPT = r"""
 2. 標註出現的關鍵技術名詞或核心概念。
 3. 輸出格式必須為純 JSON，不可帶任何 Markdown 標籤。
 
+4. 公式和檔案路徑中的反斜線必須以兩個反斜線表示，例如 "\\alpha"、"C:\\Users"。
+
 JSON 格式範例:
 {
   "summary_points": ["重點一...", "重點二..."],
@@ -39,6 +43,61 @@ FINAL_SYNTHESIS_SYSTEM_PROMPT = r"""
 2. 🔑 關鍵主題與技術重點 (分點詳細說明)
 3. 💡 總結與核心價值
 """
+
+
+NOTE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary_points": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        "keywords": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["summary_points", "keywords"],
+    "additionalProperties": False,
+}
+
+
+# Consume valid pairs first, so an already escaped backslash is never doubled.
+_ESCAPE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
+
+
+def parse_note(content):
+    if not isinstance(content, str):
+        raise TypeError("模型沒有回傳筆記文字")
+    text = clean_json_string(content)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        repaired = _ESCAPE.sub(lambda m: "\\\\" if m[0] == "\\" else m[0], text)
+        if repaired == text:
+            raise
+        data = json.loads(repaired)
+
+    if not isinstance(data, dict) or not data.get("summary_points"):
+        raise ValueError("分段筆記缺少重點")
+    for key in ("summary_points", "keywords"):
+        values = data.get(key, [])
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            raise ValueError(f"分段筆記欄位 {key} 應為文字清單")
+    return data
+
+
+def request_note(address, payload):
+    for output_format in (NOTE_SCHEMA, "json"):
+        try:
+            res = chat(address, {**payload, "format": output_format}, 300)
+        except HTTPError as exc:
+            if (
+                output_format is NOTE_SCHEMA
+                and exc.response is not None
+                and exc.response.status_code == 400
+            ):
+                continue
+            raise
+        try:
+            return parse_note(res.json()["message"]["content"])
+        except (ValueError, KeyError, TypeError) as exc:
+            if output_format == "json":
+                raise ValueError("重試後仍未取得有效的 JSON 筆記") from exc
 
 
 def summarize_single_chunk(
@@ -72,24 +131,10 @@ def summarize_single_chunk(
     }
 
     try:
-        res = chat(address, payload, 300)
-        content = res.json()["message"]["content"]
-        cleaned_content = clean_json_string(content)
-        data = json.loads(cleaned_content)
-        if strict and (
-            not isinstance(data, dict)
-            or not data.get("summary_points")
-            or any(
-                not isinstance(data.get(k, []), list)
-                or not all(isinstance(v, str) for v in data[k])
-                for k in ("summary_points", "keywords")
-                if k in data
-            )
-        ):
-            raise ValueError("分段筆記格式錯誤")
+        data = request_note(address, payload)
     except Exception as e:
         if strict:
-            raise
+            raise ValueError(f"第 {chunk.get('chunk_id', '?')} 段筆記生成失敗：{e}") from e
         data = {"summary_points": [f"筆記生成失敗: {e!s}"], "keywords": []}
 
     return {
