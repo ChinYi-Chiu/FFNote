@@ -1,8 +1,10 @@
+from base64 import b64encode
 from functools import partial
 
 import gradio as gr
 
 from core.corrector import get_ollama_models
+from core.notes_export import SCOPES, render_pdf, select_notes
 from core.ollama import list_models, normalize_endpoint
 from core.pipeline import OFFLINE, STAGES, Pipeline, Settings
 from core.remote_whisper import check_server
@@ -236,6 +238,31 @@ def load_run(selection, upload, address, current):
     )
 
 
+def export_notes(extension, markdown, scope):
+    try:
+        text = select_notes(markdown, scope)
+        content = render_pdf(text) if extension == "pdf" else text.encode("utf-8")
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+    return [f"FFNote-{SCOPES[scope]}.{extension}", b64encode(content).decode("ascii")]
+
+
+DOWNLOAD_NOTES = """
+([name, content]) => {
+    const bytes = Uint8Array.from(atob(content), c => c.charCodeAt(0));
+    const type = name.endsWith(".pdf") ? "application/pdf" : "text/markdown;charset=utf-8";
+    const url = URL.createObjectURL(new Blob([bytes], {type}));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+"""
+
+
 def editor(name, label):
     with gr.Tab(label):
         box = gr.Textbox(
@@ -340,7 +367,16 @@ with gr.Blocks(title="FFNote") as demo:
                 with gr.Tab("修正紀錄"):
                     diff = gr.Textbox(label="差異", lines=12, interactive=False)
                 with gr.Tab("全片重點筆記"):
+                    scope = gr.Radio(list(SCOPES), value="整份輸出", label="筆記輸出範圍")
+                    with gr.Row():
+                        pdf_button = gr.Button("下載 PDF", variant="primary")
+                        md_button = gr.Button("下載 Markdown（MD）")
                     summary = gr.Markdown()
+                    for button, ext in ((pdf_button, "pdf"), (md_button, "md")):
+                        download_data = gr.JSON(visible=False)
+                        button.click(
+                            partial(export_notes, ext), [summary, scope], download_data
+                        ).success(None, download_data, None, js=DOWNLOAD_NOTES)
             status = gr.Markdown()
             file = gr.File(label="最新匯出（修改後請重新匯出）", interactive=False)
 

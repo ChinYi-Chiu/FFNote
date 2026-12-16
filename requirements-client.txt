@@ -3,3 +3,6 @@ requests
 gradio>=4.0.0
 opencc-python-reimplemented>=0.1.7
 pypinyin>=0.50
+
+fpdf2>=2.9.0,<3
+markdown-it-py>=3

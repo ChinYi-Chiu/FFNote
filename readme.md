@@ -5,6 +5,18 @@ title: FFNote 使用說明
 
 # FFNote 使用說明
 
+## 匯出 PDF 或 Markdown 筆記
+
+生成筆記或載入含筆記的 Run 後，在「全片重點筆記」選擇「整份輸出」、「只輸出重點整理」或「只輸出分段筆記」，再按「下載 PDF」或「下載 Markdown（MD）」。預設匯出整份。匯出使用目前顯示的筆記，不會重新轉錄或呼叫 Ollama。
+
+舊版 Windows 使用者請在 FFNote 目錄更新套件後重新啟動程式，完整版及輕量版均可使用以下指令。
+
+```powershell
+.\venv\Scripts\python.exe -m pip install -r requirements-client.txt
+```
+
+PDF 在執行 FFNote 的電腦上產生，使用 A4 版面、自動分頁及頁碼。預設優先使用 Windows 微軟正黑體，Ubuntu 可安裝 `fonts-noto-cjk`。也可在啟動前設定環境變數 `FFNOTE_FONT` 指向支援所需文字的 TTF 或 OTF 字型檔。PDF 以文字呈現公式及連結，不載入外部圖片。MD 保留原始 Markdown 語法。
+
 ## 重新校正已完成的逐字稿
 
 1. 展開「Runs · 歷史紀錄與匯入」，選擇紀錄並按「Load Run」。舊版 `output/session-*/…/raw.temp.txt` 也會列出。換資料夾時請保留整個 `output`，或匯入 FFNote 帶時間的 TXT 或標準 SRT。
