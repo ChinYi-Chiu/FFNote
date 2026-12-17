@@ -4,6 +4,8 @@ from urllib.parse import urlsplit
 
 import requests
 
+from core.resources import cpu_only, threads
+
 LOCAL = "http://localhost:11434"
 
 
@@ -74,6 +76,14 @@ def list_models(address=""):
 
 
 def chat(address, payload, timeout):
+    if urlsplit(normalize_endpoint(address)).hostname in ("localhost", "127.0.0.1", "::1"):
+        options = dict(payload.get("options", {}))
+        if threads.get():
+            options["num_thread"] = threads.get()
+        if cpu_only.get():
+            options["num_gpu"] = 0
+        if threads.get() or cpu_only.get():
+            payload = {**payload, "options": options}
     response = requests.post(
         normalize_endpoint(address) + "/api/chat",
         json=payload,

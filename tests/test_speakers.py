@@ -39,6 +39,7 @@ class SpeakerTest(unittest.TestCase):
             patch("core.pipeline.run_transcription", return_value=(cues, None)) as whisper,
             patch("core.pipeline.correct_batch", return_value={}) as correct,
             patch("core.pipeline.notes", return_value="重點") as notes,
+            patch("core.pipeline.translate_batch", return_value={}),
             patch("core.pipeline.translate", return_value="text") as translate,
         ):
             for pair in [("甲", "乙"), ("王", "李")]:

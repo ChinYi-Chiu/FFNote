@@ -82,7 +82,16 @@ def run_series(lines, whisper, token, settings, folder, combine, title, library,
         log.append(f"總筆記納入 {len(items)}/{len(sources)} 部")
         if items:
             try:
-                body = synthesize(items, title, settings.address, settings.model, progress)
+                body = synthesize(
+                    items,
+                    title,
+                    settings.address,
+                    settings.model,
+                    progress,
+                    prompt=settings.prompt,
+                    threads=settings.threads,
+                    cpu_only=settings.cpu_only,
+                )
                 if folder:
                     library.save(folder, title, body)
                     log.append("總筆記已收藏")

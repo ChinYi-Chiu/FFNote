@@ -20,9 +20,10 @@ from core.corrector import (
 )
 from core.ollama import chat
 from core.remote_whisper import remote_transcribe
+from core.resources import limits
 from core.runs import record
 from core.speakers import classify, split_label
-from core.summarizer import summarize_chunks
+from core.summarizer import IncompleteSummary, summarize_chunks
 from core.timing import cached, execution, step
 from core.transcriber import convert_to_wav, download_youtube_audio, run_transcription
 from core.transcript import Track
@@ -56,6 +57,8 @@ class Settings:
     address: str = ""
     whisper_address: str = ""
     speakers: tuple[str, ...] = ()
+    threads: int = 0
+    cpu_only: bool = False
 
 
 @lru_cache(maxsize=2)
@@ -76,6 +79,7 @@ def translate(text, model, target, address=""):
         "model": model,
         "stream": False,
         "format": "json",
+        "think": False,
         "messages": [
             {
                 "role": "system",
@@ -88,10 +92,90 @@ def translate(text, model, target, address=""):
         ],
     }
     res = chat(address, payload, (5, 120))
-    result = json.loads(res.json()["message"]["content"])["translation"]
+    data = res.json()
+    if data.get("done_reason") == "length":
+        raise ValueError("翻譯回應遭截斷")
+    result = json.loads(data["message"]["content"])["translation"]
     if not isinstance(result, str) or not result.strip():
         raise ValueError("翻譯為空")
     return " ".join(result.splitlines()).strip()
+
+
+def translate_batch(words, settings):
+    schema = {
+        "type": "object",
+        "properties": {k: {"type": "string"} for k in words},
+        "required": list(words),
+        "additionalProperties": False,
+    }
+    payload = {
+        "model": settings.model,
+        "stream": False,
+        "think": False,
+        "format": schema,
+        "options": {"temperature": 0.1, "num_ctx": 4096},
+        "messages": [
+            {
+                "role": "system",
+                "content": "將每個字幕值分別翻譯為指定語言。保持原編號，逐行一對一，禁止合併、移動內容或補充說明。只輸出編號對譯文的 JSON 物件。",
+            },
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {"language": settings.target, "cues": words}, ensure_ascii=False
+                ),
+            },
+        ],
+    }
+    try:
+        data = chat(settings.address, payload, (5, 180)).json()
+        result = json.loads(data["message"]["content"])
+        if (
+            not isinstance(result, dict)
+            or len(result) * 2 < len(words)
+            or not result.keys() <= words.keys()
+            or data.get("done_reason") == "length"
+        ):
+            return {}
+        return {
+            k: v.strip()
+            for k, v in result.items()
+            if isinstance(v, str) and v.strip() and len(v.splitlines()) == 1
+        }
+    except requests.HTTPError as exc:
+        if exc.response is None or exc.response.status_code not in (400, 422):
+            raise
+        return {}
+    except (ValueError, KeyError, TypeError):
+        return {}
+
+
+def translate_segments(segments, settings, progress):
+    output = []
+    start = 0
+    while start < len(segments):
+        end = start
+        size = 0
+        while end < len(segments) and end - start < 12:
+            size += len(segments[end]["text"].encode())
+            if end > start and size > 1200:
+                break
+            end += 1
+        progress(
+            0.85 + 0.14 * start / len(segments), desc=f"翻譯 {start + 1}–{end}/{len(segments)}"
+        )
+        batch = segments[start:end]
+        pairs = [split_label(s) for s in batch]
+        words = {str(s["id"]): text for s, (_, text) in zip(batch, pairs, strict=True) if text}
+        with step(f"翻譯 {start + 1}–{end}/{len(segments)}"):
+            results = translate_batch(words, settings) if len(words) >= 4 else {}
+            for s, (label, text) in zip(batch, pairs, strict=True):
+                value = results.get(str(s["id"]))
+                if not value and text:
+                    value = translate(text, settings.model, settings.target, settings.address)
+                output.append(dict(s, text=label + (value or "")))
+        start = end
+    return output
 
 
 def notes(segments, settings):
@@ -108,6 +192,10 @@ def notes(segments, settings):
         strict=True,
         address=settings.address,
     )
+    return render_notes(result)
+
+
+def render_notes(result):
     sections = ["# 📝 全片摘要", result["final_summary"], "---\n# 🧩 分段詳細筆記"]
     for n in result["chunk_notes"]:
         points = "\n".join("- " + point for point in n["summary_points"])
@@ -279,7 +367,7 @@ class Pipeline:
         return self.tracks[key]
 
     def run(self, source, whisper, settings, progress, warn, stage="auto", token=""):
-        with execution(self, progress) as report:
+        with limits(settings.threads, settings.cpu_only), execution(self, progress) as report:
             self._run(source, whisper, settings, report, warn, stage, token)
 
     def _run(self, source, whisper, settings, progress, warn, stage, token):
@@ -343,7 +431,10 @@ class Pipeline:
         self._downstream(progress, warn, online, stage)
 
     def downstream(self, progress, warn, online=None, stage="auto"):
-        with execution(self, progress) as report:
+        with (
+            limits(self.settings.threads, self.settings.cpu_only),
+            execution(self, progress) as report,
+        ):
             self._downstream(report, warn, online, stage)
 
     def _downstream(self, progress, warn, online, stage):
@@ -374,6 +465,14 @@ class Pipeline:
                 else:
                     cached("生成筆記")
                 self.summary = self.summaries[key]
+            except IncompleteSummary as exc:
+                self.summary = render_notes(
+                    {
+                        "final_summary": "⚠ 全片摘要未完成，已保留分段筆記。",
+                        "chunk_notes": exc.notes,
+                    }
+                )
+                warn(f"全片摘要失敗，已保留分段筆記 · {exc}")
             except (
                 requests.RequestException,
                 ValueError,
@@ -387,19 +486,7 @@ class Pipeline:
             try:
                 if stage != "auto" or key not in self.tracks:
                     with step("逐字稿翻譯"):
-                        output = []
-                        for i, s in enumerate(segments):
-                            progress(
-                                0.85 + 0.14 * i / len(segments),
-                                desc=f"翻譯 {i + 1}/{len(segments)}",
-                            )
-                            label, words = split_label(s)
-                            text = (
-                                translate(words, settings.model, settings.target, settings.address)
-                                if words
-                                else ""
-                            )
-                            output.append(dict(s, text=label + text))
+                        output = translate_segments(segments, settings, progress)
                         self.track("translated", key, output)
                 else:
                     cached("逐字稿翻譯")

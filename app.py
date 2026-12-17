@@ -119,6 +119,8 @@ def make_settings(
     target,
     detect,
     speaker_names,
+    thread_limit,
+    cpu_only,
 ):
     advanced = mode == "進階版"
     role = custom_role.strip() if advanced else preset_role
@@ -148,6 +150,8 @@ def make_settings(
         address=checked_endpoint(address, checked),
         whisper_address=whisper_address.strip(),
         speakers=speakers,
+        threads=int(thread_limit),
+        cpu_only=cpu_only,
     )
 
 
@@ -174,6 +178,8 @@ def start(
     target,
     detect,
     speaker_names,
+    thread_limit,
+    cpu_only,
     raw,
     corrected,
     translated,
@@ -204,6 +210,8 @@ def start(
         target,
         detect,
         speaker_names,
+        thread_limit,
+        cpu_only,
     )
     try:
         for name, text in zip(TRACKS, (raw, corrected, translated)):
@@ -377,6 +385,8 @@ def restore_preferences(raw):
         value = data.get(key, default)
         if key == "model":
             values[key] = value if isinstance(value, str) else None
+        elif key == "thread_limit":
+            values[key] = value if type(value) is int and 0 <= value <= 16 else 0
         elif isinstance(default, bool):
             values[key] = value if isinstance(value, bool) else default
         elif isinstance(value, str) and (
@@ -408,13 +418,55 @@ library = Library()
 ALL = "全部資料夾"
 
 
-def refresh_library(selected=ALL):
+def refresh_library(selected=ALL, query=""):
     folders, choices = library.index(None if selected == ALL else selected)
+    if selected not in folders and selected != ALL:
+        selected = ALL
+        folders, choices = library.index()
+    choices = [
+        (label, key) for label, key in choices if query.strip().casefold() in label.casefold()
+    ]
     return (
         gr.update(choices=[ALL, *folders], value=selected if selected in folders else ALL),
-        gr.update(choices=choices, value=[]),
+        gr.update(
+            choices=choices,
+            value=[],
+            label=f"找到 {len(choices)} 份筆記 · 勾選一份閱讀，多份可彙整",
+        ),
         gr.update(choices=folders),
         gr.update(choices=folders),
+        gr.update(choices=folders),
+        gr.update(choices=folders),
+        gr.update(value=query),
+    )
+
+
+def prepare_delete(keys, selected, whole):
+    try:
+        plan = library.deletion(keys, selected if whole else None)
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+    folder_name, rows = plan
+    heading = f"整個「{folder_name}」資料夾（含搜尋未顯示的筆記）" if whole else "勾選的書籤"
+    message = (
+        f"即將永久刪除{heading}，共 {len(rows)} 份。歷史 Run 和其他副本會保留。\n"
+        + "\n".join(f"• {f} ／ {t}" for _, f, t in rows)
+    )
+    return plan, gr.update(visible=True), message
+
+
+def delete_bookmarks(plan):
+    try:
+        count = library.delete(plan)
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+    return (
+        *refresh_library(),
+        f"已刪除 {count} 份書籤。歷史 Run 已保留。",
+        None,
+        gr.update(visible=False),
+        "",
+        "",
     )
 
 
@@ -440,13 +492,34 @@ def open_bookmark(keys):
     return library.read(keys)[0]
 
 
-def merge_bookmarks(keys, title, address, checked, model, progress=gr.Progress()):  # noqa: B008
+def merge_bookmarks(
+    keys,
+    title,
+    address,
+    checked,
+    model,
+    mode,
+    preset,
+    custom,
+    thread_limit,
+    cpu_only,
+    progress=gr.Progress(),  # noqa: B008
+):
     endpoint = checked_endpoint(address, checked)
     try:
         items = library.read(keys)
         if len(items) < 2:
             raise ValueError("請至少勾選兩份筆記。")
-        return title, synthesize(items, title, endpoint, model, progress)
+        return title, synthesize(
+            items,
+            title,
+            endpoint,
+            model,
+            progress,
+            prompt=custom if mode == "進階版" else PROMPTS[preset],
+            threads=thread_limit,
+            cpu_only=cpu_only,
+        )
     except Exception as exc:
         raise gr.Error(f"彙整失敗 · {exc}") from exc
 
@@ -476,6 +549,8 @@ def batch(
     target,
     detect,
     speaker_names,
+    thread_limit,
+    cpu_only,
     progress=gr.Progress(),  # noqa: B008
 ):
     settings = make_settings(
@@ -498,6 +573,8 @@ def batch(
         target,
         detect,
         speaker_names,
+        thread_limit,
+        cpu_only,
     )
     if collect and not (folder or "").strip():
         raise gr.Error("請輸入收藏用的資料夾名稱。")
@@ -544,6 +621,9 @@ QUEUE = {"concurrency_id": "pipeline", "concurrency_limit": 1}
 with gr.Blocks(title="FFNote") as demo:
     session = gr.State(None)
     warning = gr.Textbox(visible=False)
+    gr.HTML(
+        """<style>#book-list {max-height: 340px; overflow-y: auto} #book-list label:has(input[type=checkbox]) {width:100%; padding:9px; border-bottom:1px solid var(--border-color-primary); overflow-wrap:anywhere} </style>"""
+    )
     gr.Markdown("# 🎙️ FFNote · 語音轉錄與筆記")
     with gr.Row():
         with gr.Column(scale=2):
@@ -622,6 +702,20 @@ with gr.Blocks(title="FFNote") as demo:
                     label="依首次發言順序填入 2–6 個名稱，以逗號分隔",
                     info="每部影片獨立分組。可能認錯，請核對原稿中的【名稱】。",
                 )
+            with gr.Accordion("資源限制（實驗）", open=False):
+                thread_limit = gr.Slider(
+                    0,
+                    16,
+                    value=0,
+                    step=1,
+                    label="本機 CPU 工作執行緒上限（每個工具）",
+                    info="0 沿用原設定。邊工作邊轉錄建議先試 2。適用本機 Whisper、FFmpeg 和本機 Ollama。",
+                )
+                cpu_only = gr.Checkbox(
+                    False,
+                    label="本機 Whisper、Ollama 改用 CPU，讓出 GPU",
+                    info="速度可能變慢並增加 RAM 使用量。遠端服務不受影響。",
+                )
             stage = gr.Dropdown(
                 [(label, key) for key, label in STAGES.items()],
                 value="auto",
@@ -651,38 +745,70 @@ with gr.Blocks(title="FFNote") as demo:
                             partial(export_notes, ext), [summary, scope], download_data
                         ).success(None, download_data, None, js=DOWNLOAD_NOTES)
                 with gr.Tab("書籤"):
-                    gr.Markdown(
-                        "先載入有筆記的歷史紀錄，或完成單片轉錄。輸入新資料夾名稱即可建立分類。"
-                    )
-                    folder = gr.Dropdown(
-                        [],
-                        value="我的筆記",
-                        allow_custom_value=True,
-                        interactive=True,
-                        label="存入或移至資料夾",
-                    )
-                    bookmark_title = gr.Textbox(
-                        label="單片書籤標題", placeholder="留空時沿用影片名稱或主題"
-                    )
-                    add = gr.Button("收藏目前的全片筆記", variant="primary")
+                    with gr.Accordion("＋ 收藏目前的全片筆記", open=False):
+                        gr.Markdown("要收藏以前的筆記，請先在左側載入歷史 Run。")
+                        with gr.Row():
+                            folder = gr.Dropdown(
+                                [],
+                                value="我的筆記",
+                                allow_custom_value=True,
+                                interactive=True,
+                                label="收藏到（可輸入新資料夾）",
+                            )
+                            bookmark_title = gr.Textbox(
+                                label="單片書籤標題", placeholder="留空沿用影片名稱"
+                            )
+                        add = gr.Button("收藏目前的全片筆記", variant="primary")
                     book_status = gr.Markdown()
                     with gr.Row():
                         browse = gr.Dropdown([ALL], value=ALL, label="瀏覽資料夾", interactive=True)
-                        reload_books = gr.Button("更新書籤")
+                        search = gr.Textbox(
+                            label="搜尋書籤", placeholder="輸入關鍵字", interactive=True
+                        )
+                        reload_books = gr.Button("清除篩選", size="sm", scale=0)
                     picks = gr.CheckboxGroup(
-                        [], label="勾選筆記（可在全部資料夾跨類別勾選）", interactive=True
+                        [], label="我的筆記", interactive=True, elem_id="book-list"
                     )
                     with gr.Row():
                         view = gr.Button("閱讀選取的筆記")
-                        move = gr.Button("移到指定資料夾")
-                    combined_title = gr.Textbox(
-                        label="筆記標題", value="主題總筆記", interactive=True
-                    )
+                        select_all = gr.Button("全選搜尋結果")
+                        clear = gr.Button("取消全選")
+                    with gr.Accordion("移動或刪除", open=False):
+                        destination = gr.Dropdown(
+                            [],
+                            allow_custom_value=True,
+                            interactive=True,
+                            label="移到哪個資料夾？可輸入新名稱",
+                        )
+                        move = gr.Button("移動勾選的筆記")
+                        with gr.Row():
+                            remove = gr.Button("刪除勾選的筆記", variant="stop")
+                            remove_folder = gr.Button("刪除目前資料夾", variant="stop")
+                        pending = gr.State(None)
+                        with gr.Group(visible=False) as confirmation:
+                            warning_text = gr.Textbox(
+                                label="請核對刪除清單", interactive=False, lines=4
+                            )
+                            with gr.Row():
+                                cancel = gr.Button("取消")
+                                confirm = gr.Button("確認永久刪除", variant="stop")
+                    gr.Markdown("### 總筆記與閱讀區\n勾選至少兩份筆記，依左側提示詞設定彙整。")
                     with gr.Row():
+                        combined_title = gr.Textbox(
+                            label="筆記標題", value="主題總筆記", interactive=True
+                        )
                         merge = gr.Button("將勾選項目彙整為總筆記", variant="primary")
-                        keep = gr.Button("收藏下方筆記")
                     preview = gr.Markdown()
                     download_buttons(preview)
+                    with gr.Row():
+                        save_folder = gr.Dropdown(
+                            [],
+                            value="我的筆記",
+                            allow_custom_value=True,
+                            interactive=True,
+                            label="另存到（可輸入新資料夾）",
+                        )
+                        keep = gr.Button("收藏閱讀區筆記")
                 with gr.Tab("系列批次"):
                     gr.Markdown(
                         "沿用左側模型、語言、提示詞與處理選項。每部從轉錄開始，單片的執行起點不影響這裡。"
@@ -709,10 +835,37 @@ with gr.Blocks(title="FFNote") as demo:
             status = gr.Markdown()
             file = gr.File(label="最新匯出（修改後請重新匯出）", interactive=False)
 
-    book_outputs = [browse, picks, folder, batch_folder]
+    book_outputs = [browse, picks, folder, batch_folder, destination, save_folder, search]
     demo.load(refresh_library, None, book_outputs)
     reload_books.click(refresh_library, None, book_outputs)
-    browse.input(refresh_library, browse, book_outputs)
+    browse.input(refresh_library, [browse, search], book_outputs)
+    search.input(
+        lambda f, q: refresh_library(f, q)[1], [browse, search], picks, show_progress="hidden"
+    )
+    select_all.click(
+        lambda f, q: [
+            k
+            for label, k in library.index(None if f == ALL else f)[1]
+            if q.strip().casefold() in label.casefold()
+        ],
+        [browse, search],
+        picks,
+    )
+    clear.click(list, None, picks)
+    for button, whole in [(remove, False), (remove_folder, True)]:
+        button.click(
+            partial(prepare_delete, whole=whole),
+            [picks, browse],
+            [pending, confirmation, warning_text],
+            **QUEUE,
+        )
+    cancel.click(lambda: (None, gr.update(visible=False)), None, [pending, confirmation])
+    confirm.click(
+        delete_bookmarks,
+        pending,
+        [*book_outputs, book_status, pending, confirmation, preview, warning_text],
+        **QUEUE,
+    )
     add.click(
         lambda f, t, b, p: save_bookmark(
             f,
@@ -725,16 +878,27 @@ with gr.Blocks(title="FFNote") as demo:
         [*book_outputs, book_status],
         **QUEUE,
     )
-    move.click(move_bookmarks, [picks, folder], [*book_outputs, book_status], **QUEUE)
+    move.click(move_bookmarks, [picks, destination], [*book_outputs, book_status], **QUEUE)
     view.click(open_bookmark, picks, [combined_title, preview])
     merge.click(
         merge_bookmarks,
-        [picks, combined_title, address, checked, model],
+        [
+            picks,
+            combined_title,
+            address,
+            checked,
+            model,
+            mode,
+            preset_prompt,
+            custom_prompt,
+            thread_limit,
+            cpu_only,
+        ],
         [combined_title, preview],
         **QUEUE,
     )
     keep.click(
-        save_bookmark, [folder, combined_title, preview], [*book_outputs, book_status], **QUEUE
+        save_bookmark, [save_folder, combined_title, preview], [*book_outputs, book_status], **QUEUE
     )
     expand.click(expand_list, list_url, lines)
     summarize.change(batch_options, summarize, [collect, combine])
@@ -772,6 +936,8 @@ with gr.Blocks(title="FFNote") as demo:
             target,
             detect,
             speaker_names,
+            thread_limit,
+            cpu_only,
         ],
         [batch_log, series_body],
         **QUEUE,
@@ -782,6 +948,8 @@ with gr.Blocks(title="FFNote") as demo:
     refresh.click(refresh_model, [address, model], model_outputs)
     # Keep preferences scoped to this browser and origin. Never include input media or tokens.
     preferences = {
+        "thread_limit": thread_limit,
+        "cpu_only": cpu_only,
         "whisper": whisper,
         "script": script,
         "whisper_address": whisper_address,
@@ -868,6 +1036,8 @@ with gr.Blocks(title="FFNote") as demo:
             target,
             detect,
             speaker_names,
+            thread_limit,
+            cpu_only,
             *boxes,
         ],
         [session, *boxes, diff, summary, file, status, runs, stage, timings],

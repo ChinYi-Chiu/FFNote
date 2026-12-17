@@ -6,6 +6,7 @@ from typing import Any
 from requests import HTTPError
 
 from core.ollama import chat
+from core.synthesis import compose
 from core.timing import report, step
 
 DEFAULT_MODEL = "qwen3.5:4b"
@@ -95,7 +96,10 @@ def request_note(address, payload):
                 continue
             raise
         try:
-            return parse_note(res.json()["message"]["content"])
+            data = res.json()
+            if data.get("done_reason") == "length":
+                raise ValueError("分段回應遭截斷")
+            return parse_note(data["message"]["content"])
         except (ValueError, KeyError, TypeError) as exc:
             if output_format == "json":
                 raise ValueError("重試後仍未取得有效的 JSON 筆記") from exc
@@ -128,7 +132,7 @@ def summarize_single_chunk(
             {"role": "user", "content": user_prompt},
         ],
         "stream": False,
-        "options": {"temperature": 0.2},
+        "options": {"temperature": 0.2, "num_ctx": 8192},
     }
 
     try:
@@ -176,33 +180,21 @@ def summarize_chunks(
             f"### [Chunk {note['chunk_id']:03d}] ({note['start']:.1f}s - {note['end']:.1f}s)\n{points_str}"
         )
 
-    combined_notes = "\n\n".join(all_points_text)
-    synthesis_prompt = f"【主題】: {topic}\n\n【各分段重點彙整】:\n{combined_notes}"
-
-    payload = {
-        "model": model_name,
-        "messages": [
-            {
-                "role": "system",
-                "content": ("根據分段筆記以 Markdown 撰寫摘要，遵循以下需求：" + prompt)
-                if prompt
-                else FINAL_SYNTHESIS_SYSTEM_PROMPT,
-            },
-            {"role": "user", "content": synthesis_prompt},
-        ],
-        "stream": False,
-        "options": {"temperature": 0.3},
-    }
-
+    system = (
+        ("根據分段筆記以 Markdown 撰寫摘要，遵循以下需求：" + prompt)
+        if prompt
+        else FINAL_SYNTHESIS_SYSTEM_PROMPT
+    )
     try:
-        with step("全片摘要"):
-            res = chat(address, payload, 300)
-            final_summary = res.json()["message"]["content"]
-            if strict and not final_summary.strip():
-                raise ValueError("摘要為空")
-    except Exception as e:
+        final_summary, _ = compose(all_points_text, system, topic, address, model_name, chat, 0.83)
+    except Exception as exc:
         if strict:
-            raise
-        final_summary = f"全片彙整失敗: {e!s}"
-
+            raise IncompleteSummary(chunk_notes, str(exc)) from exc
+        final_summary = f"全片彙整失敗: {exc!s}"
     return {"chunk_notes": chunk_notes, "final_summary": final_summary}
+
+
+class IncompleteSummary(ValueError):
+    def __init__(self, notes, error):
+        super().__init__(error)
+        self.notes = notes

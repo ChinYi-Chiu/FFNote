@@ -34,6 +34,7 @@ class PipelineTest(unittest.TestCase):
             key: text.replace("向目", "項目") for key, text in cues.items()
         }
         self.summary = self.mock("core.pipeline.notes", "notes")
+        self.mock("core.pipeline.translate_batch", {})
         self.translate = self.mock("core.pipeline.translate", None)
         self.translate.side_effect = lambda text, *args: "EN " + text
 

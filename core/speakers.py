@@ -5,6 +5,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from core.resources import ffmpeg_options
+
 
 def names(value):
     result = tuple(s.strip() for s in re.split("[,，]", value) if s.strip())
@@ -44,6 +46,7 @@ def classify(path, segments, labels, progress):
         subprocess.run(
             [
                 "ffmpeg",
+                *ffmpeg_options(),
                 "-nostdin",
                 "-v",
                 "error",

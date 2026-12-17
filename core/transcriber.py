@@ -5,6 +5,7 @@ from pathlib import Path
 import yt_dlp
 
 from core.config import AUDIO_DIR
+from core.resources import cpu_only, ffmpeg_options, threads
 from core.timing import download_reporter, report, step
 
 
@@ -74,6 +75,7 @@ def convert_to_wav(source_file: Path, video_id: str) -> Path:
     output_wav = AUDIO_DIR / f"{video_id}.wav"
     cmd = [
         "ffmpeg",
+        *ffmpeg_options(),
         "-y",
         "-i",
         str(source_file),
@@ -98,7 +100,9 @@ def run_transcription(
     except ImportError as exc:
         raise ValueError("本機 Whisper 未安裝，請填寫 Whisper API 位址或安裝完整版。") from exc
     # 自動判斷是否有支援 CUDA 的 NVIDIA 顯卡
-    if device is None:
+    if cpu_only.get():
+        device = "cpu"
+    elif device is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
     if compute_type is None:
@@ -109,7 +113,12 @@ def run_transcription(
     with step("檢查或下載本機 Whisper 模型"):
         folder = model_path(model_size, download_reporter(0.14))
     with step("載入本機 Whisper 模型"):
-        model = WhisperModel(folder, device=device, compute_type=compute_type)
+        model = WhisperModel(
+            folder,
+            device=device,
+            compute_type=compute_type,
+            **({"cpu_threads": threads.get()} if threads.get() else {}),
+        )
     with step("本機語音偵測與轉錄"):
         return infer(model, audio_path, language)
 

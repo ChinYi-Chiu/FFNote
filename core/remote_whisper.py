@@ -8,6 +8,7 @@ from urllib.parse import urlencode, urlsplit
 
 import requests
 
+from core.resources import ffmpeg_options
 from core.timing import remote_timings, step
 
 
@@ -187,6 +188,7 @@ def remote_transcribe(path, name, address, token, progress, force=False, languag
                 subprocess.run(
                     [
                         "ffmpeg",
+                        *ffmpeg_options(),
                         "-nostdin",
                         "-loglevel",
                         "error",
