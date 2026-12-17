@@ -151,3 +151,37 @@ def restore_visible(pipeline, raw, corrected, translated, source, whisper, stage
                 cues = [dict(s, text=w) for s, w in zip(segments, words, strict=True)]
                 pipeline.active[name] = pipeline.track(name, uuid4().hex, cues)
     return "correct_only" if stage == "auto" else stage
+
+
+def note_runs(root=OUTPUT_DIR, selected=None):
+    """Read only saved summary snapshots, without restoring media or editing Runs."""
+    entries = {}
+    for path in root.glob("session-*/run-*.json"):
+        key = str(path.relative_to(root))
+        if selected is not None and key not in selected:
+            continue
+        try:
+            if not path.resolve().is_relative_to(root.resolve()):
+                continue
+            data = json.loads(path.read_text(encoding="utf8"))
+            body = data.get("summary")
+            if not isinstance(body, str) or not body.strip():
+                continue
+            title = data.get("title") or data.get("topic") or data.get("source") or "未命名影片"
+            stamp = path.stat().st_mtime_ns
+            entries[key] = (stamp, title, body)
+        except (OSError, ValueError, AttributeError):
+            continue
+    if selected is not None:
+        if any(key not in entries for key in selected):
+            raise ValueError("找不到已選的筆記，請更新清單。")
+        return [entries[key][1:] for key in dict.fromkeys(selected)]
+    return [
+        (
+            f"{datetime.fromtimestamp(stamp / 1e9):%Y-%m-%d %H:%M} · {title[:64]} · {key[-11:-5]}",
+            key,
+        )
+        for key, (stamp, title, _) in sorted(
+            entries.items(), key=lambda pair: pair[1][0], reverse=True
+        )
+    ]

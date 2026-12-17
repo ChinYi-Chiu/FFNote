@@ -24,7 +24,11 @@ class LibraryTest(unittest.TestCase):
         other.move([b], "主題 A")
         self.assertEqual(len(self.library.index("主題 A")[1]), 2)
         self.assertEqual(other.index("主題 B")[1], [])
-        for folder, title, body in [("", "課", "內文"), ("A", "課", " "), ("B", "", "摘要")]:
+        for folder, title, body in [
+            ("全部資料夾", "課", "內文"),
+            ("A", "課", " "),
+            ("B", "", "摘要"),
+        ]:
             with self.assertRaises(ValueError):
                 other.save(folder, title, body)
 

@@ -1,0 +1,967 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>我的書籤 · FFNote</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      :root {
+        --ink: #203230;
+        --dim: #667672;
+        --line: #dee6e2;
+        --green: #106955;
+        --pale: #e1f0e9;
+        --paper: #f4f7f5;
+        --red: #b73830;
+      }
+      body {
+        margin: 0;
+        font:
+          14px/1.6 system-ui,
+          "Microsoft JhengHei",
+          sans-serif;
+        color: var(--ink);
+        background: white;
+      }
+      h1,
+      h2,
+      p {
+        margin: 0;
+      }
+      button,
+      input,
+      select {
+        font: inherit;
+        color: inherit;
+      }
+      button,
+      select {
+        cursor: pointer;
+      }
+      button,
+      input[type="search"],
+      select,
+      dialog input {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: white;
+        padding: 7px 12px;
+      }
+      button,
+      .row,
+      header,
+      .label {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      button {
+        justify-content: center;
+        white-space: nowrap;
+        font-weight: 500;
+      }
+      button:hover:not(:disabled),
+      .entry:hover {
+        background: var(--paper);
+      }
+      button:disabled {
+        opacity: 0.42;
+        cursor: default;
+      }
+      button.primary,
+      .primary:hover:not(:disabled) {
+        background: var(--green);
+        color: white;
+        border-color: transparent;
+      }
+      .primary:hover:not(:disabled) {
+        filter: brightness(1.1);
+      }
+      button.flat {
+        background: none;
+        border: 0;
+        padding: 5px 7px;
+      }
+      button.flat:hover:not(:disabled) {
+        background: #102c2210;
+      }
+      button.danger {
+        color: var(--red);
+      }
+      button:focus-visible,
+      input:focus-visible,
+      select:focus-visible,
+      [tabindex]:focus-visible {
+        outline: 2px solid #198d75;
+      }
+      svg {
+        width: 18px;
+        height: 18px;
+        flex-shrink: 0;
+        stroke: currentColor;
+        fill: none;
+        stroke-width: 1.7;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      header {
+        height: 65px;
+        border-bottom: 1px solid var(--line);
+        padding: 0 22px;
+        gap: 14px;
+      }
+      .brand {
+        color: var(--green);
+        font-size: 21px;
+        letter-spacing: -0.7px;
+        font-weight: 740;
+      }
+      .brand svg {
+        width: 30px;
+        height: 32px;
+        fill: var(--green);
+        color: white;
+        stroke-width: 1.6;
+        background: var(--green);
+        padding: 4px;
+        border-radius: 8px;
+      }
+      header strong {
+        border-left: 1px solid var(--line);
+        padding-left: 16px;
+        font-size: 16px;
+      }
+      .grow {
+        flex: 1;
+        min-width: 0;
+      }
+      .muted,
+      small {
+        color: var(--dim);
+      }
+      small {
+        font-size: 12px;
+      }
+      main {
+        display: grid;
+        height: calc(100dvh - 65px);
+        grid-template-columns: clamp(205px, 18vw, 285px) clamp(306px, 28vw, 430px) minmax(0, 1fr);
+      }
+      aside,
+      section,
+      .reader {
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+      }
+      aside,
+      section {
+        border-right: 1px solid var(--line);
+      }
+      aside {
+        background: var(--paper);
+        padding: 20px 13px;
+      }
+      .caption {
+        font-weight: 600;
+        letter-spacing: 1px;
+        color: var(--dim);
+        font-size: 12px;
+        padding: 18px 6px 9px;
+      }
+      .scroll {
+        overflow: auto;
+        min-height: 0;
+        flex: 1;
+      }
+      .entry {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        cursor: pointer;
+        min-width: 0;
+      }
+      .entry.active,
+      .entry.active:hover {
+        background: var(--pale);
+        color: var(--green);
+      }
+      .entry.drop {
+        box-shadow: inset 0 0 0 2px var(--green);
+        background: #cff6de;
+      }
+      .folder {
+        padding: 6px 6px 6px 11px;
+        border-radius: 8px;
+        margin: 3px 0;
+        min-height: 40px;
+      }
+      .folder.active {
+        font-weight: 650;
+      }
+      .truncate {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .hint {
+        padding: 14px 8px 0;
+        font-size: 12px;
+        color: var(--dim);
+        border-top: 1px solid var(--line);
+      }
+      .panel {
+        padding: 20px 18px 12px;
+      }
+      h2 {
+        font-size: 18px;
+        line-height: 1.5;
+      }
+      .search {
+        position: relative;
+        margin: 14px 0;
+      }
+      .search svg {
+        position: absolute;
+        top: 10px;
+        left: 10px;
+        color: var(--dim);
+      }
+      input[type="search"] {
+        width: 100%;
+        padding-left: 36px;
+        background: #f8faf9;
+      }
+      input[type="checkbox"] {
+        accent-color: var(--green);
+        width: 16px;
+        height: 16px;
+        margin: 0;
+        flex-shrink: 0;
+        cursor: pointer;
+      }
+      .note {
+        border-top: 1px solid #e9eeeb;
+        padding: 16px 13px 16px 18px;
+        gap: 12px;
+      }
+      .note.active {
+        box-shadow: inset 3px 0 var(--green);
+        background: #edf7f2;
+      }
+      .note b {
+        display: block;
+        font-size: 15px;
+        margin-bottom: 4px;
+      }
+      .note small {
+        display: block;
+      }
+      .foot {
+        padding: 14px;
+        border-top: 1px solid var(--line);
+      }
+      .reader > .row {
+        padding: 15px 22px;
+        border-bottom: 1px solid var(--line);
+        min-height: 66px;
+        flex-wrap: wrap;
+      }
+      article {
+        max-width: 820px;
+        margin: auto;
+        line-height: 1.92;
+        font-size: 16px;
+        overflow-wrap: anywhere;
+        padding: clamp(24px, 4vw, 64px);
+      }
+      article h1 {
+        font-size: 1.7em;
+        line-height: 1.45;
+        margin: 0 0 24px;
+      }
+      article h2,
+      article h3 {
+        margin: 26px 0 12px;
+      }
+      article p {
+        margin: 12px 0;
+      }
+      article blockquote {
+        border-left: 4px solid #77bba2;
+        padding-left: 15px;
+        margin-left: 0;
+        color: #465952;
+      }
+      article pre,
+      article code {
+        background: #f0f4f2;
+        padding: 3px 6px;
+        border-radius: 5px;
+        white-space: pre-wrap;
+      }
+      article table {
+        border-collapse: collapse;
+      }
+      td,
+      th {
+        border: 1px solid var(--line);
+        padding: 5px 10px;
+      }
+      article hr {
+        border: 0;
+        border-top: 1px solid var(--line);
+        margin: 32px 0;
+      }
+      article a {
+        color: var(--green);
+      }
+      .empty {
+        text-align: center;
+        color: var(--dim);
+        padding: 66px 14px;
+      }
+      .empty svg {
+        display: block;
+        margin: 0 auto 15px;
+        width: 42px;
+        height: 42px;
+        opacity: 0.65;
+      }
+      #menu,
+      dialog {
+        border-radius: 13px;
+        border: 1px solid var(--line);
+        box-shadow: 0 12px 44px #132f2620;
+        color: var(--ink);
+        background: white;
+      }
+      #menu {
+        position: fixed;
+        padding: 6px;
+        z-index: 5;
+        width: 210px;
+        max-height: 90dvh;
+        overflow: auto;
+      }
+      #menu button {
+        width: 100%;
+        border: 0;
+        justify-content: flex-start;
+      }
+      dialog {
+        width: min(430px, 94vw);
+        padding: 22px;
+      }
+      dialog::backdrop {
+        background: #10251d52;
+      }
+      dialog input,
+      dialog select {
+        width: 100%;
+        margin-top: 5px;
+      }
+      dialog label {
+        display: block;
+        margin: 14px 0;
+      }
+      dialog p {
+        white-space: pre-wrap;
+        margin: 12px 0;
+        max-height: 35dvh;
+        overflow: auto;
+        overflow-wrap: anywhere;
+      }
+      dialog .row {
+        justify-content: flex-end;
+        margin-top: 22px;
+      }
+      #toast {
+        position: fixed;
+        bottom: 20px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: #183e33;
+        color: white;
+        padding: 10px 20px;
+        border-radius: 10px;
+        z-index: 6;
+        max-width: 90vw;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      @media (max-width: 920px) {
+        main {
+          grid-template-columns: 190px minmax(0, 1fr);
+          height: auto;
+        }
+        aside,
+        section {
+          height: 44dvh;
+        }
+        .reader {
+          grid-column: 1/-1;
+          border-top: 1px solid var(--line);
+        }
+        .hint {
+          display: none;
+        }
+        .reader .scroll {
+          overflow: visible;
+        }
+        header {
+          padding: 0 12px;
+          gap: 8px;
+        }
+      }
+      @media (max-width: 540px) {
+        main {
+          display: block;
+        }
+        aside {
+          height: 205px;
+          padding: 6px 10px;
+        }
+        .caption {
+          padding: 2px 6px;
+        }
+        .panel {
+          padding: 10px;
+        }
+        .search {
+          margin: 6px 0;
+        }
+        header strong,
+        #status {
+          display: none;
+        }
+        .reader > .row {
+          padding: 10px;
+        }
+        .foot {
+          padding: 8px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="brand row">
+        <svg viewBox="0 0 24 24"><path d="M6 4h12v17l-6-4-6 4zM9 9h6" /></svg>FFNote
+      </div>
+      <strong>我的書籤</strong><small class="grow truncate" id="status" role="status"></small
+      ><button id="refresh">重新整理</button><button id="merge" class="primary" disabled>彙整筆記</button>
+    </header>
+    <main>
+      <aside>
+        <div id="all"></div>
+        <div class="row caption">
+          <span class="grow">資料夾</span
+          ><button class="flat" id="create" title="新增資料夾" aria-label="新增資料夾">＋</button>
+        </div>
+        <div id="folders" class="scroll"></div>
+        <div class="hint">將筆記拖到資料夾即可移動。<br />按右鍵或 ⋯ 查看更多操作。</div>
+      </aside>
+      <section>
+        <div class="panel">
+          <h2 class="truncate" id="location"></h2>
+          <div class="search">
+            <svg viewBox="0 0 24 24">
+              <circle cx="10" cy="10" r="7" />
+              <path d="m15 15 6 6" /></svg
+            ><input type="search" id="query" placeholder="搜尋筆記標題或資料夾" aria-label="搜尋筆記" />
+          </div>
+          <div class="row">
+            <input type="checkbox" id="check" aria-label="全選目前清單" /><small
+              id="count"
+              class="grow"
+            ></small
+            ><button class="flat" id="clear">清除選取</button>
+          </div>
+        </div>
+        <div class="scroll" id="list"></div>
+        <div class="row foot">
+          <button class="grow" id="move">移動</button><button class="danger" id="remove">刪除</button>
+        </div>
+      </section>
+      <div class="reader">
+        <div class="row">
+          <span class="grow truncate" id="title"></span
+          ><button id="save" hidden class="primary">收藏總筆記</button><button id="pdf">PDF ↓</button
+          ><button id="md">MD ↓</button><button id="more" class="flat" aria-label="目前筆記選單">⋯</button>
+        </div>
+        <div class="scroll" id="scroll"><article id="body"></article></div>
+      </div>
+    </main>
+    <div id="menu" hidden></div>
+    <div id="toast" role="status" hidden></div>
+    <dialog id="dialog">
+      <form id="form">
+        <h2 id="heading"></h2>
+        <p id="message"></p>
+        <label id="nameBox">名稱<input required id="name" maxlength="200" /></label>
+        <label id="parentBox">目的資料夾<select id="parent"></select></label>
+        <div class="row">
+          <button type="button" id="cancel">取消</button><button class="primary" id="ok">確定</button>
+        </div>
+      </form>
+    </dialog>
+    <script nonce="__TOKEN__">
+      "use strict";
+      const $ = (id) => document.getElementById(id);
+      const icons = {
+        all: "M3 4h7v7H3zM14 4h7v7h-7zM3 15h7v6H3zM14 15h7v6h-7z",
+        folder: "M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18",
+        root: "M3 11l9-8 9 8M5 10v11h5v-7h4v7h5V10",
+        note: "M5 3h10l4 4v14H5zM14 3v6h5M9 12h6M9 16h6",
+        move: "M4 12h16m-6-6 6 6-6 6",
+        trash: "M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7",
+        plus: "M12 4v16M4 12h16",
+        edit: "m4 16 12-12 4 4-12 12-5 1zM14 6l4 4",
+      };
+      function el(tag, cls, text) {
+        const n = document.createElement(tag);
+        n.className = cls;
+        if (text !== undefined) n.textContent = text;
+        return n;
+      }
+      function icon(key) {
+        const n = el("span", "row");
+        n.innerHTML = '<svg viewBox="0 0 24 24"><path d="' + icons[key] + '"/></svg>';
+        return n;
+      }
+      let db,
+        folder = null,
+        current = null,
+        draft = null,
+        dragging = null,
+        timer,
+        busy = false,
+        readId = 0;
+      const selected = new Set();
+      const note = (id) => db.notes.find((n) => n.id === id);
+      function toast(text) {
+        clearTimeout(timer);
+        $("toast").textContent = text;
+        $("toast").hidden = false;
+        timer = setTimeout(() => ($("toast").hidden = true), 4200);
+      }
+      window.addEventListener("unhandledrejection", (e) => toast(e.reason.message));
+      async function api(action, data = {}) {
+        const r = await fetch("/bookmarks/" + action, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-FFNote": "__TOKEN__" },
+          body: JSON.stringify(data),
+        });
+        if (!r.ok) {
+          const error = await r.json().catch(() => ({}));
+          throw Error(error.detail || "操作失敗，請重新整理");
+        }
+        return ["pdf", "md"].includes(action) ? r.blob() : r.json();
+      }
+      function ask(heading, { message = "", name, parent, omit, ok = "確定" } = {}) {
+        $("heading").textContent = heading;
+        $("message").textContent = message;
+        $("nameBox").hidden = $("name").disabled = name === undefined;
+        $("name").value = name ?? "";
+        $("parentBox").hidden = parent === undefined;
+        $("parent").replaceChildren(
+          ...tree()
+            .filter(([f]) => !omit || !inside(f, omit))
+            .map(([f, d]) => new Option("　".repeat(d) + f, f, false, f === parent)),
+        );
+        $("ok").textContent = ok;
+        $("dialog").showModal();
+        if (name !== undefined) $("name").select();
+        return new Promise((resolve) => {
+          const done = (value) => {
+            $("dialog").close();
+            resolve(value);
+          };
+          $("cancel").onclick = () => done(null);
+          $("dialog").oncancel = (e) => {
+            e.preventDefault();
+            done(null);
+          };
+          $("form").onsubmit = (e) => {
+            e.preventDefault();
+            done({ name: $("name").value.trim(), parent: $("parent").value });
+          };
+        });
+      }
+      function inside(f, ancestor) {
+        while (f) {
+          if (f === ancestor) return true;
+          if (f === db.root) break;
+          f = db.folders[f];
+        }
+        return false;
+      }
+      function tree(f = db.root, d = 0) {
+        return [
+          [f, d],
+          ...Object.keys(db.folders)
+            .filter((k) => db.folders[k] === f)
+            .sort((a, b) => a.localeCompare(b, "zh-Hant"))
+            .flatMap((k) => tree(k, d + 1)),
+        ];
+      }
+      function menu(e, actions) {
+        e.preventDefault();
+        e.stopPropagation();
+        const m = $("menu");
+        m.replaceChildren();
+        for (const [title, kind, fn] of actions) {
+          const b = el("button", kind === "trash" ? "danger" : "", title);
+          b.prepend(icon(kind));
+          b.onclick = () => {
+            m.hidden = true;
+            fn();
+          };
+          m.append(b);
+        }
+        m.hidden = false;
+        const r = e.currentTarget.getBoundingClientRect();
+        m.style.left = Math.max(4, Math.min(innerWidth - m.offsetWidth - 6, e.clientX || r.left)) + "px";
+        m.style.top = Math.max(4, Math.min(innerHeight - m.offsetHeight - 6, e.clientY || r.bottom)) + "px";
+      }
+      document.addEventListener("click", () => ($("menu").hidden = true));
+      document.onkeydown = (e) => {
+        if (e.key === "Escape") $("menu").hidden = true;
+      };
+      function entry(row, open, actions) {
+        row.tabIndex = 0;
+        row.onclick = open;
+        row.onkeydown = (e) => {
+          if (e.target === row && e.key === "Enter") open();
+        };
+        if (actions) {
+          row.oncontextmenu = (e) => menu(e, actions());
+          const more = el("button", "flat", "⋯");
+          more.title = "更多操作";
+          more.onclick = row.oncontextmenu;
+          row.append(more);
+        }
+      }
+      function drag(row, data) {
+        row.draggable = true;
+        row.ondragstart = (e) => {
+          dragging = data();
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", "FFNote");
+        };
+        row.ondragend = () => {
+          dragging = null;
+          document.querySelectorAll(".drop").forEach((n) => n.classList.remove("drop"));
+        };
+      }
+      function folders() {
+        $("all").replaceChildren();
+        $("folders").replaceChildren();
+        for (const [f, d] of [[null, 0], ...tree()]) {
+          const row = el("div", "entry folder" + (folder === f ? " active" : ""));
+          row.style.paddingLeft = 11 + Math.min(d, 6) * 13 + "px";
+          row.append(
+            icon(!f ? "all" : f === db.root ? "root" : "folder"),
+            el("span", "grow truncate", f || "全部筆記"),
+            el("small", "", f ? db.notes.filter((n) => n.folder === f).length : db.notes.length),
+          );
+          row.title = f || "全部筆記";
+          entry(
+            row,
+            () => {
+              folder = f;
+              $("query").value = "";
+              if (!draft && f && note(current)?.folder !== f) read(visible()[0]?.id);
+              else render();
+            },
+            f ? () => folderMenu(f) : null,
+          );
+          if (f) {
+            if (f !== db.root) drag(row, () => ({ folder: f }));
+            row.ondragover = (e) => {
+              if (dragging) {
+                e.preventDefault();
+                row.classList.add("drop");
+              }
+            };
+            row.ondragleave = (e) => {
+              if (!row.contains(e.relatedTarget)) row.classList.remove("drop");
+            };
+            row.ondrop = (e) => {
+              e.preventDefault();
+              row.classList.remove("drop");
+              const data = dragging;
+              dragging = null;
+              if (data?.keys) move(data.keys, f);
+              else if (data?.folder && data.folder !== f) changeFolder(data.folder, f, data.folder);
+            };
+          }
+          $(f ? "folders" : "all").append(row);
+        }
+      }
+      function visible() {
+        const q = $("query").value.trim().toLocaleLowerCase();
+        return db.notes.filter(
+          (n) =>
+            (!folder || n.folder === folder) && (n.title + " " + n.folder).toLocaleLowerCase().includes(q),
+        );
+      }
+      function controls() {
+        const rows = visible(),
+          count = rows.filter((n) => selected.has(n.id)).length;
+        $("check").checked = count > 0 && count === rows.length;
+        $("check").indeterminate = count > 0 && count < rows.length;
+        $("count").textContent = rows.length + " 份 · 已選 " + selected.size;
+        $("merge").disabled = busy || selected.size < 2;
+        $("remove").disabled = $("move").disabled = $("clear").disabled = !selected.size;
+        $("merge").textContent = busy
+          ? "彙整中…"
+          : selected.size
+            ? "彙整筆記 (" + selected.size + ")"
+            : "彙整筆記";
+      }
+      function list() {
+        $("location").textContent = folder || "全部筆記";
+        $("list").replaceChildren();
+        for (const n of visible()) {
+          const row = el("div", "entry note" + (n.id === current ? " active" : ""));
+          const check = el("input", "");
+          check.type = "checkbox";
+          check.checked = selected.has(n.id);
+          check.setAttribute("aria-label", "選取 " + n.title);
+          check.onclick = (e) => {
+            e.stopPropagation();
+            check.checked ? selected.add(n.id) : selected.delete(n.id);
+            controls();
+          };
+          const name = el("div", "grow");
+          name.append(
+            el("b", "truncate", n.title),
+            el("small", "truncate", n.folder + " · " + n.created.slice(0, 16)),
+          );
+          row.append(check, name);
+          row.title = n.title;
+          entry(
+            row,
+            () => read(n.id),
+            () => noteMenu(n),
+          );
+          drag(row, () => ({ keys: selection(n.id) }));
+          $("list").append(row);
+        }
+        if (!$("list").children.length) {
+          const empty = el(
+            "div",
+            "empty",
+            $("query").value ? "找不到符合的筆記" : "還沒有筆記，可從主頁收藏或拖曳移入",
+          );
+          empty.prepend(icon("note"));
+          $("list").append(empty);
+        }
+        controls();
+      }
+      function render() {
+        if (folder && folder !== db.root && !Object.hasOwn(db.folders, folder)) folder = null;
+        for (const id of selected) if (!note(id)) selected.delete(id);
+        folders();
+        list();
+        $("title").textContent = draft?.title || note(current)?.title || "閱讀區";
+        $("save").hidden = !draft;
+        $("more").hidden = !current;
+        $("pdf").disabled = $("md").disabled = !current && !draft;
+      }
+      async function refresh(data) {
+        db = data || (await api("index"));
+        if (!draft && !note(current)) return read(visible()[0]?.id);
+        render();
+      }
+      async function read(id) {
+        if (draft && !confirm("尚未收藏這份總筆記，確定切換？")) return;
+        const seq = ++readId;
+        draft = null;
+        current = id;
+        render();
+        $("body").replaceChildren(
+          el("div", "empty", id ? "讀取中…" : "在主頁產生筆記後，按「收藏目前的全片筆記」。"),
+        );
+        if (!id) return;
+        const data = await api("read", { keys: [id] });
+        if (seq === readId) {
+          $("body").innerHTML = data.html;
+          $("scroll").scrollTop = 0;
+          for (const a of $("body").querySelectorAll("a")) {
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+          }
+        }
+      }
+      function selection(id) {
+        return selected.has(id) ? [...selected] : [id];
+      }
+      async function changeFolder(name, parent, previous) {
+        db = await api("folder", { folder: name, parent, previous });
+        folder = name;
+        render();
+        toast("已更新資料夾");
+      }
+      async function newFolder(parent) {
+        const r = await ask("新增資料夾", { name: "", parent });
+        if (r) await changeFolder(r.name, r.parent);
+      }
+      function folderMenu(f) {
+        const actions = [
+          ["新增子資料夾", "plus", () => newFolder(f)],
+          [
+            "選取資料夾內筆記",
+            "all",
+            () => {
+              folder = f;
+              $("query").value = "";
+              for (const n of visible()) selected.add(n.id);
+              render();
+            },
+          ],
+        ];
+        if (f !== db.root)
+          actions.push(
+            [
+              "改名或移動資料夾",
+              "edit",
+              async () => {
+                const r = await ask("編輯資料夾", { name: f, parent: db.folders[f], omit: f });
+                if (r) await changeFolder(r.name, r.parent, f);
+              },
+            ],
+            ["刪除資料夾", "trash", () => remove({ whole: true, folder: f })],
+          );
+        return actions;
+      }
+      function noteMenu(n) {
+        const keys = selection(n.id);
+        return [
+          ["閱讀筆記", "note", () => read(n.id)],
+          ...(keys.length > 1 ? [["彙整選取的筆記", "all", () => $("merge").click()]] : []),
+          [
+            "重新命名",
+            "edit",
+            async () => {
+              const r = await ask("重新命名", { name: n.title });
+              if (r) await refresh(await api("rename", { keys: [n.id], title: r.name }));
+            },
+          ],
+          ["移動 " + keys.length + " 份", "move", () => move(keys)],
+          ["複製到…", "plus", () => move(keys, null, true)],
+          ["下載 PDF", "note", () => download("pdf", n)],
+          ["下載 Markdown", "note", () => download("md", n)],
+          ["刪除 " + keys.length + " 份", "trash", () => remove({ keys })],
+        ];
+      }
+      async function move(keys, to, copy = false) {
+        if (!to) {
+          const r = await ask(copy ? "複製到資料夾" : "移動到資料夾", { parent: folder || db.root });
+          if (!r) return;
+          to = r.parent;
+        }
+        const data = await api(copy ? "copy" : "move", { keys, folder: to });
+        selected.clear();
+        folder = to;
+        $("query").value = "";
+        await refresh(data);
+        toast((copy ? "已複製" : "已移動") + " " + keys.length + " 份筆記");
+      }
+      async function remove(input) {
+        const plan = await api("plan", input);
+        const message = [
+          ...plan.folders.map((r) => "▸ " + r[0]),
+          ...plan.notes.map((r) => r[1] + " ／ " + r[2]),
+        ].join("\n");
+        const r = await ask("永久刪除 " + plan.notes.length + " 份筆記？", {
+          message: "歷史 Run 會保留。此操作無法復原。\n\n" + message,
+          ok: "確認永久刪除",
+        });
+        if (r) await refresh(await api("delete", { ...input, plan }));
+      }
+      async function download(type, n) {
+        const blob = await api(type, n ? { keys: [n.id] } : { body: draft.body });
+        const a = el("a", "");
+        a.download = (n || draft).title + "." + type;
+        a.href = URL.createObjectURL(blob);
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      }
+      $("merge").onclick = async () => {
+        if (draft && !confirm("要捨棄尚未收藏的總筆記嗎？")) return;
+        const preferences = JSON.parse(localStorage.getItem("ffnote.preferences.v1") || "{}");
+        const keys = [...selected];
+        const r = await ask("彙整 " + keys.length + " 份筆記", {
+          name: "主題總筆記",
+          message:
+            "將筆記送至 " +
+            (preferences.address || "本機 Ollama") +
+            "，使用 " +
+            (preferences.model || "主頁所選模型") +
+            " 及主頁提示詞。",
+          ok: "開始彙整",
+        });
+        if (!r) return;
+        busy = true;
+        controls();
+        $("status").textContent = "正在整理筆記…";
+        try {
+          const data = await api("merge", { keys, title: r.name, preferences });
+          readId++;
+          current = null;
+          draft = { title: r.name, body: data.body };
+          render();
+          $("body").innerHTML = data.html;
+          $("scroll").scrollTop = 0;
+        } finally {
+          busy = false;
+          controls();
+          $("status").textContent = "";
+        }
+      };
+      $("save").onclick = async () => {
+        const r = await ask("收藏總筆記", { name: draft.title, parent: folder || db.root });
+        if (!r) return;
+        const data = await api("save", { title: r.name, body: draft.body, folder: r.parent });
+        draft = null;
+        folder = r.parent;
+        db = data;
+        selected.clear();
+        await read(db.notes[0].id);
+        toast("已收藏總筆記");
+      };
+      $("more").onclick = (e) => menu(e, noteMenu(note(current)));
+      $("create").onclick = () => newFolder(folder || db.root);
+      $("refresh").onclick = () => refresh();
+      $("query").oninput = list;
+      $("clear").onclick = () => {
+        selected.clear();
+        list();
+      };
+      $("check").onchange = () => {
+        for (const n of visible()) $("check").checked ? selected.add(n.id) : selected.delete(n.id);
+        list();
+      };
+      $("move").onclick = () => move([...selected]);
+      $("remove").onclick = () => remove({ keys: [...selected] });
+      for (const type of ["pdf", "md"]) $(type).onclick = () => download(type, note(current));
+      window.onbeforeunload = (e) => {
+        if (draft || busy) {
+          e.preventDefault();
+          e.returnValue = "";
+        }
+      };
+      window.onfocus = () => {
+        if (db && !$("dialog").open && !dragging) refresh();
+      };
+      refresh();
+    </script>
+  </body>
+</html>

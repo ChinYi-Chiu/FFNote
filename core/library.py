@@ -11,6 +11,15 @@ from core.resources import limits
 from core.synthesis import compose, pack
 from core.timing import execution
 
+ROOT = "根目錄"
+
+
+def folder_name(value):
+    name = (value or "").strip() or ROOT
+    if name == "全部資料夾":
+        raise ValueError("請換一個資料夾名稱。")
+    return name
+
 
 class Library:
     def __init__(self, root=OUTPUT_DIR):
@@ -22,14 +31,94 @@ class Library:
             db.execute("""CREATE TABLE IF NOT EXISTS notes (
                 id TEXT PRIMARY KEY, folder TEXT NOT NULL, title TEXT NOT NULL,
                 body TEXT NOT NULL, created TEXT DEFAULT (datetime('now','localtime')))""")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS folders (name TEXT PRIMARY KEY, parent TEXT NOT NULL)"
+            )
             yield db
 
+    @staticmethod
+    def tree(db):
+        # Original databases store only the folder name on each note.
+        parents = {
+            name: ROOT
+            for (name,) in db.execute("SELECT DISTINCT folder FROM notes")
+            if name != ROOT
+        }
+        parents.update(db.execute("SELECT name,parent FROM folders"))
+        return parents
+
+    def catalog(self):
+        with self.connect() as db:
+            db.execute("BEGIN")
+            parents = self.tree(db)
+            db.row_factory = sqlite3.Row
+            notes = [
+                dict(r)
+                for r in db.execute("SELECT id,title,folder,created FROM notes ORDER BY rowid DESC")
+            ]
+        return {"root": ROOT, "folders": parents, "notes": notes}
+
+    def change_folder(self, name, parent=ROOT, previous=None):
+        name = folder_name(name)
+        parent = folder_name(parent)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            tree = self.tree(db)
+            if name == ROOT or (name != previous and name in tree):
+                raise ValueError("名稱重複或空白，請換一個名稱。")
+            if previous is not None and previous not in tree:
+                raise ValueError("找不到原資料夾。")
+            ancestor = parent
+            while ancestor != ROOT:
+                if ancestor == previous or ancestor not in tree:
+                    raise ValueError("無法移入自身、子資料夾或不存在的位置。")
+                ancestor = tree[ancestor]
+            if parent != ROOT:
+                db.execute("INSERT OR IGNORE INTO folders VALUES(?,?)", (parent, tree[parent]))
+            if previous:
+                db.execute("DELETE FROM folders WHERE name=?", (previous,))
+                db.execute("UPDATE folders SET parent=? WHERE parent=?", (name, previous))
+                db.execute("UPDATE notes SET folder=? WHERE folder=?", (name, previous))
+            db.execute("INSERT INTO folders VALUES(?,?)", (name, parent))
+        return name
+
+    def rename(self, key, title):
+        if not title.strip():
+            raise ValueError("請輸入標題。")
+        with self.connect() as db:
+            if not db.execute("UPDATE notes SET title=? WHERE id=?", (title.strip(), key)).rowcount:
+                raise ValueError("找不到筆記。")
+
+    def folder_plan(self, folder, expected=None):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            tree = self.tree(db)
+            if folder not in tree or folder == ROOT:
+                raise ValueError("無法刪除根目錄或不存在的資料夾。")
+            names = [folder]
+            for parent in names:
+                names.extend(sorted(n for n, p in tree.items() if p == parent))
+            rows = [
+                list(r)
+                for r in db.execute("SELECT id,folder,title FROM notes ORDER BY id")
+                if r[1] in names
+            ]
+            plan = {"folders": [[n, tree[n]] for n in names], "notes": rows}
+            if expected is not None:
+                if plan != expected:
+                    raise ValueError("資料夾已變更，請重新確認。")
+                db.executemany("DELETE FROM notes WHERE id=?", [(row[0],) for row in rows])
+                db.executemany("DELETE FROM folders WHERE name=?", [(n,) for n in names])
+            return plan
+
     def save(self, folder, title, body):
-        folder, title = (folder or "").strip(), (title or "").strip()
-        if folder == "全部資料夾" or not folder or not title or not (body or "").strip():
-            raise ValueError("請先產生或載入筆記，並填寫資料夾與標題。")
+        folder, title = folder_name(folder), (title or "").strip()
+        if not title or not (body or "").strip():
+            raise ValueError("請先產生或載入筆記，並填寫標題。")
         key = uuid4().hex
         with self.connect() as db:
+            if folder != ROOT:
+                db.execute("INSERT OR IGNORE INTO folders VALUES(?,?)", (folder, ROOT))
             db.execute(
                 "INSERT INTO notes(id,folder,title,body) VALUES(?,?,?,?)",
                 (key, folder, title, body),
@@ -38,9 +127,7 @@ class Library:
 
     def index(self, folder=None):
         with self.connect() as db:
-            folders = [
-                r[0] for r in db.execute("SELECT DISTINCT folder FROM notes ORDER BY folder")
-            ]
+            folders = [ROOT, *sorted(self.tree(db))]
             rows = db.execute(
                 """SELECT folder,title,created,id FROM notes
                 WHERE ? IS NULL OR folder=? ORDER BY rowid DESC""",
@@ -61,16 +148,21 @@ class Library:
         return rows
 
     def move(self, keys, folder):
-        if not (folder or "").strip() or folder.strip() == "全部資料夾" or not keys:
+        folder = folder_name(folder)
+        if not keys:
             raise ValueError("請勾選書籤並指定目的資料夾。")
         with self.connect() as db:
-            db.executemany(
-                "UPDATE notes SET folder=? WHERE id=?", [(folder.strip(), k) for k in keys]
-            )
+            db.execute("BEGIN IMMEDIATE")
+            if folder != ROOT:
+                db.execute("INSERT OR IGNORE INTO folders VALUES(?,?)", (folder, ROOT))
+            if db.executemany(
+                "UPDATE notes SET folder=? WHERE id=?", [(folder, k) for k in keys]
+            ).rowcount != len(keys):
+                raise ValueError("部分筆記已不存在，請重新整理。")
 
     def deletion(self, keys, folder=None):
         if folder is not None:
-            if not folder or folder == "全部資料夾":
+            if not folder or folder in (ROOT, "全部資料夾"):
                 raise ValueError("請先選擇一個資料夾。")
             keys = [key for _, key in self.index(folder)[1]]
         if not keys:

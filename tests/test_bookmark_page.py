@@ -1,0 +1,98 @@
+import json
+import re
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from core.bookmarks import routes
+from core.library import ROOT, Library
+from core.runs import note_runs
+
+
+class BookmarkPageTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.lib = Library(self.root)
+
+    def test_old_notes_and_empty_folders(self):
+        db = sqlite3.connect(self.lib.path)
+        db.execute(
+            "CREATE TABLE notes(id TEXT PRIMARY KEY,folder TEXT,title TEXT,body TEXT,created TEXT)"
+        )
+        db.execute("INSERT INTO notes VALUES('id','舊分類','舊筆記','原文','日期')")
+        db.commit()
+        db.close()
+        self.assertEqual(self.lib.catalog()["folders"], {"舊分類": ROOT})
+        self.lib.change_folder("子分類", "舊分類")
+        self.lib.change_folder("課程", previous="舊分類")
+        self.assertEqual(self.lib.catalog()["folders"]["子分類"], "課程")
+        self.assertEqual(self.lib.index("課程")[1][0][1], "id")
+        self.assertEqual(self.lib.read(["id"]), [("舊筆記", "原文")])
+        self.lib.move(["id"], "")
+        self.assertEqual(self.lib.index(ROOT)[1][0][1], "id")
+        self.assertIn("子分類", Library(self.root).catalog()["folders"])
+
+    def test_tree_safety(self):
+        self.lib.change_folder("課程")
+        self.lib.change_folder("期中", "課程")
+        self.lib.change_folder("小考", "期中")
+        self.lib.save("小考", "考題", "甲")
+        key = self.lib.save("", "收藏", "乙")
+        with self.assertRaises(ValueError):
+            self.lib.change_folder("課程", "小考", "課程")
+        with self.assertRaises(ValueError):
+            self.lib.folder_plan(ROOT)
+        with self.assertRaises(ValueError):
+            self.lib.change_folder("新名", previous=ROOT)
+        plan = self.lib.folder_plan("課程")
+        self.assertEqual(len(plan["folders"]), 3)
+        self.lib.save("期中", "新增", "丙")
+        with self.assertRaises(ValueError):
+            self.lib.folder_plan("課程", plan)
+        self.assertEqual(len(self.lib.index()[1]), 3)
+        self.lib.folder_plan("課程", self.lib.folder_plan("課程"))
+        self.assertEqual(self.lib.catalog()["folders"], {})
+        self.assertEqual(self.lib.read([key]), [("收藏", "乙")])
+
+    def test_history_snapshot_selection(self):
+        session = self.root / "session-abc"
+        session.mkdir()
+        for name, text in [("a", "第一份"), ("b", "第二份"), ("c", " ")]:
+            (session / f"run-{name}.json").write_text(
+                json.dumps({"title": name, "summary": text}), encoding="utf8"
+            )
+        (session / "run-broken.json").write_text("{", encoding="utf8")
+        choices = {label.split(" · ")[1]: key for label, key in note_runs(self.root)}
+        self.assertEqual(set(choices), {"a", "b"})
+        self.assertEqual(
+            note_runs(self.root, [choices["b"], choices["a"]]), [("b", "第二份"), ("a", "第一份")]
+        )
+        with self.assertRaises(ValueError):
+            note_runs(self.root, ["../data.json"])
+
+    def test_companion_page(self):
+        key = self.lib.save(None, "原稿", "## 重點\n\n<script>alert(1)</script>")
+        with TestClient(FastAPI(routes=routes(self.lib, {}))) as client:
+            html = client.get("/bookmarks").text
+            self.assertIn("我的書籤", html)
+            self.assertEqual(client.post("/bookmarks/index", json={}).status_code, 403)
+            client.headers["X-FFNote"] = re.search(r'<script nonce="([^"]+)"', html)[1]
+            catalog = client.post("/bookmarks/index", json={}).json()
+            self.assertEqual(catalog["notes"][0]["folder"], ROOT)
+            info = {"keys": [key]}
+            rendered = client.post("/bookmarks/read", json=info).json()["html"]
+            self.assertIn("<h2>重點</h2>", rendered)
+            self.assertNotIn("<script>", rendered)
+            self.assertEqual(client.post("/bookmarks/delete", json=info).status_code, 400)
+            plan = client.post("/bookmarks/plan", json=info).json()
+            self.lib.rename(key, "改名")
+            self.assertEqual(
+                client.post("/bookmarks/delete", json={**info, "plan": plan}).status_code, 400
+            )
+            self.assertEqual(len(self.lib.index()[1]), 1)
