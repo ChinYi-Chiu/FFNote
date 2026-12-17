@@ -1,13 +1,20 @@
 """Run each input independently, retaining all completed Runs on disk."""
 
 import re
+import shutil
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import yt_dlp
 
+from core.config import AUDIO_DIR
 from core.library import synthesize
 from core.pipeline import Pipeline
+from core.resilience import current, gate, memory
+from core.timing import Trace, now
+from core.transcriber import download_youtube_audio
 
 
 def playlist(url):
@@ -47,15 +54,101 @@ def run_series(lines, whisper, token, settings, folder, combine, title, library,
         raise ValueError("請填寫總筆記標題。")
     log = []
     items = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        yield from _process(
+            sources,
+            whisper,
+            token,
+            settings,
+            folder,
+            combine,
+            title,
+            library,
+            progress,
+            pool,
+            log,
+            items,
+        )
+
+
+def _preload(url, trace, index):
+    start, begin = now(), time.monotonic()
+    status = "失敗"
+    try:
+        result = download_youtube_audio(url)
+        status = "完成"
+        return result
+    finally:
+        trace.write(
+            step=f"預下載第 {index} 部",
+            start=start,
+            end=now(),
+            status=status,
+            seconds=round(time.monotonic() - begin, 4),
+        )
+
+
+def _process(
+    sources,
+    whisper,
+    token,
+    settings,
+    folder,
+    combine,
+    title,
+    library,
+    progress,
+    pool,
+    log,
+    items,
+):
+    future = None
     for i, source in enumerate(sources, 1):
+        gate()
         prefix = f"{i}/{len(sources)}"
 
         def report(value, desc, prefix=prefix, index=i):
-            progress((index - 1 + value) / len(sources) * 0.94, desc=f"第 {prefix} 部 · {desc}")
+            progress(
+                (index - 1 + value) / len(sources) * 0.94,
+                desc=f"第 {prefix} 部 · {desc}",
+            )
 
         warnings = []
         try:
             pipeline = Pipeline()
+            if future:
+                report(0, "等待預下載")
+                try:
+                    pipeline.prefetched = future.result()
+                except Exception:  # noqa: BLE001 - speculative download can fall back
+                    warnings.append("預下載失敗，改為正常下載")
+                future = None
+
+            def start_next(index=i, pipeline=pipeline):
+                nonlocal future
+                control = current.get()
+                if (
+                    not control
+                    or not control.prefetch
+                    or index >= len(sources)
+                    or not sources[index].startswith(("https://", "http://"))
+                    or settings.cpu_only
+                    or settings.threads
+                    or (memory() or 0) < 2048
+                ):
+                    return
+                try:
+                    if shutil.disk_usage(AUDIO_DIR).free < 2**30:
+                        return
+                except OSError:
+                    return
+                gate()
+                trace = Trace(pipeline.root, None)
+                control.paths.append(trace.path)
+                future = pool.submit(_preload, sources[index], trace, index + 1)
+                log.append(f"背景預下載第 {index + 1} 部")
+
+            pipeline.on_audio_ready = start_next
             pipeline.run(source, whisper, settings, report, warnings.append, token=token)
             name = f"{i:03} · {pipeline.media_title or Path(source).name or source}"
             log.append(
@@ -79,22 +172,46 @@ def run_series(lines, whisper, token, settings, folder, combine, title, library,
         yield "\n".join(log), ""
     body = ""
     if combine:
+        gate()
         log.append(f"總筆記納入 {len(items)}/{len(sources)} 部")
         if items:
-            try:
-                body = synthesize(
-                    items,
-                    title,
-                    settings.address,
-                    settings.model,
-                    progress,
-                    prompt=settings.prompt,
-                    threads=settings.threads,
-                    cpu_only=settings.cpu_only,
-                )
-                if folder:
-                    library.save(folder, title, body)
-                    log.append("總筆記已收藏")
-            except Exception as exc:  # noqa: BLE001 - isolate failures between unrelated videos
-                log.append(f"總筆記處理失敗 · {exc}")
+            yield from _merge((items, title, settings, folder, log), library, progress)
+            return
     yield "\n".join(log + ["批次結束，單片結果請到歷史紀錄查看。"]), body
+
+
+def _merge(pending, library, progress):
+    items, title, settings, folder, log = pending
+    control = current.get()
+    if control:
+        control.pending = pending
+    log = list(log)
+    body = ""
+    try:
+        body = synthesize(
+            items,
+            title,
+            settings.address,
+            settings.model,
+            progress,
+            prompt=settings.prompt,
+            threads=settings.threads,
+            cpu_only=settings.cpu_only,
+        )
+        if control:
+            control.pending = None
+        if folder:
+            library.save(folder, title, body)
+            log.append("總筆記已收藏")
+    except Exception as exc:  # noqa: BLE001 - preserve results for manual recovery
+        log.append(f"總筆記處理失敗 · {exc}")
+        if control and control.pending:
+            log.append("可按「重試本批總筆記」沿用已完成的分組。")
+    yield "\n".join(log + ["批次結束，單片結果請到歷史紀錄查看。"]), body
+
+
+def retry_merge(control, library, progress):
+    if not control.pending:
+        raise ValueError("本頁沒有待重試的批次總筆記。")
+    control.ready.set()
+    yield from control.drive(_merge(control.pending, library, progress))

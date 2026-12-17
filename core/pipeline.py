@@ -162,7 +162,8 @@ def translate_segments(segments, settings, progress):
                 break
             end += 1
         progress(
-            0.85 + 0.14 * start / len(segments), desc=f"翻譯 {start + 1}–{end}/{len(segments)}"
+            0.85 + 0.14 * start / len(segments),
+            desc=f"翻譯 {start + 1}–{end}/{len(segments)}",
         )
         batch = segments[start:end]
         pairs = [split_label(s) for s in batch]
@@ -214,6 +215,8 @@ class Pipeline:
         self.source = ""
         self.whisper_name = "large-v3-turbo"
         self.root = Path(tempfile.mkdtemp(dir=root, prefix="session-"))
+        self.prefetched = None
+        self.on_audio_ready = None
         self.audio = {}
         self.titles = {}
         self.media_title = ""
@@ -245,8 +248,9 @@ class Pipeline:
                     info = (
                         download_youtube_audio(source, force=True)
                         if stage == "full"
-                        else download_youtube_audio(source)
+                        else self.prefetched or download_youtube_audio(source)
                     )
+                self.prefetched = None
                 self.titles[media] = info.get("title", "")
                 with step("轉換音訊"):
                     self.audio[media] = convert_to_wav(info["source_file"], info["id"])
@@ -261,6 +265,8 @@ class Pipeline:
             self.media_title = path.stem
             stat = path.stat()
             media = (str(path), stat.st_size, stat.st_mtime_ns)
+        if self.on_audio_ready:
+            self.on_audio_ready()
         language = SCRIPTS[script]
         key = digest((media, whisper, address, language))
         force = stage in ("full", "whisper")
@@ -311,7 +317,11 @@ class Pipeline:
         if track_key not in self.tracks:
             mapping = dict(zip(dict.fromkeys(v for v in assigned if v != "待確認"), labels))
             cues = [
-                dict(s, speaker_label=True, text=f"【{mapping.get(v, '待確認')}】{s['text']}")
+                dict(
+                    s,
+                    speaker_label=True,
+                    text=f"【{mapping.get(v, '待確認')}】{s['text']}",
+                )
                 for s, v in zip(raw.segments(), assigned, strict=True)
             ]
             self.track("raw", track_key, cues)
@@ -367,13 +377,25 @@ class Pipeline:
         return self.tracks[key]
 
     def run(self, source, whisper, settings, progress, warn, stage="auto", token=""):
-        with limits(settings.threads, settings.cpu_only), execution(self, progress) as report:
+        with (
+            limits(settings.threads, settings.cpu_only),
+            execution(self, progress) as report,
+        ):
+            from core.timing import set_warning
+
+            set_warning(warn, whisper, settings.whisper_address)
             self._run(source, whisper, settings, report, warn, stage, token)
 
     def _run(self, source, whisper, settings, progress, warn, stage, token):
         if stage not in STAGES:
             raise ValueError("未知執行起點")
-        reuse = stage in ("correct", "correct_only", "downstream", "summary", "translation")
+        reuse = stage in (
+            "correct",
+            "correct_only",
+            "downstream",
+            "summary",
+            "translation",
+        )
         if stage == "correct_only" and SCRIPTS[settings.script]:
             raise ValueError("同音校正只支援中文。英文與日文請選擇重做筆記或翻譯。")
         if reuse and "raw" not in self.active:
@@ -393,12 +415,23 @@ class Pipeline:
                 return
         else:
             raw = self.transcribe(
-                source, whisper, settings.script, progress, settings.whisper_address, token, stage
+                source,
+                whisper,
+                settings.script,
+                progress,
+                settings.whisper_address,
+                token,
+                stage,
             )
             if settings.speakers:
                 try:
                     raw = self.label_speakers(raw, source, settings.speakers, progress)
-                except (ImportError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                except (
+                    ImportError,
+                    ValueError,
+                    OSError,
+                    subprocess.SubprocessError,
+                ) as exc:
                     warn(f"講者辨識失敗，保留無標記原稿 · {exc}")
             self.source = source
             self.whisper_name = whisper

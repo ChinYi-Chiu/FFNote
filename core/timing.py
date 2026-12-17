@@ -1,6 +1,8 @@
 """Per-execution pipeline telemetry. No media paths, prompts or credentials."""
 
 import json
+import os
+import platform
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
@@ -19,12 +21,16 @@ class Trace:
     def __init__(self, root, callback):
         self.path = root / f"timing-{uuid4().hex}.jsonl"
         self.callback = callback
+        self.hardware = {
+            "client": platform.system() + " " + platform.machine(),
+            "cpu_count": os.cpu_count(),
+        }
         self.current = (0, "準備中", time.monotonic())
         self.failed = False
 
     def write(self, **row):
         with self.path.open("a", encoding="utf8") as f:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            f.write(json.dumps({**self.hardware, **row}, ensure_ascii=False) + "\n")
 
     def show(self):
         fraction, desc, started = self.current
@@ -43,6 +49,10 @@ class Trace:
 def execution(pipeline, callback):
     trace = Trace(pipeline.root, callback)
     pipeline.timing = trace.path
+    from core.resilience import current
+
+    if current.get():
+        current.get().paths.append(trace.path)
     token = _current.set(trace)
     stop = Event()
     thread = Thread(target=copy_context().run, args=(trace.heartbeat, stop), daemon=True)
@@ -58,6 +68,9 @@ def execution(pipeline, callback):
 
 @contextmanager
 def step(name, status="完成"):
+    from core.resilience import gate
+
+    gate()
     trace = _current.get()
     if trace is None:
         yield
@@ -141,3 +154,21 @@ def remote_timings(rows):
                 seconds=seconds,
                 status=row["status"],
             )
+
+
+def set_warning(callback, whisper, remote):
+    trace = _current.get()
+    trace.warning = callback
+    trace.hardware.update(whisper=whisper, whisper_location="remote" if remote else "local")
+
+
+def notify(message):
+    trace = _current.get()
+    if trace:
+        trace.progress(trace.current[0], message)
+
+
+def metric(**row):
+    trace = _current.get()
+    if trace:
+        trace.write(step="Ollama · " + trace.current[1], **row)

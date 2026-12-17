@@ -11,8 +11,9 @@ from core.notes_export import SCOPES, render_pdf, select_notes
 from core.ollama import list_models, normalize_endpoint
 from core.pipeline import OFFLINE, SCRIPTS, STAGES, Pipeline, Settings
 from core.remote_whisper import check_server
+from core.resilience import Control, export_csv
 from core.runs import available, note_runs, restore, restore_visible
-from core.series import playlist, run_series
+from core.series import playlist, retry_merge, run_series
 from core.speakers import names
 from core.timing import display
 
@@ -24,7 +25,11 @@ PROMPTS = {
     "快速導讀": "用五個短句列出最值得記住的內容。",
 }
 LANGUAGES = ["英文", "日文", "韓文", "法文", "德文", "西班牙文", "繁體中文", "簡體中文"]
-TRACKS = {"raw": "原始逐字稿", "corrected": "校正後逐字稿", "translated": "翻譯後逐字稿"}
+TRACKS = {
+    "raw": "原始逐字稿",
+    "corrected": "校正後逐字稿",
+    "translated": "翻譯後逐字稿",
+}
 
 
 def process_pipeline(
@@ -37,9 +42,18 @@ def process_pipeline(
     """Keep the original four-output API for existing clients."""
     pipeline = Pipeline()
     pipeline.run(
-        url_or_file, whisper_model_name, Settings(topic, ollama_model_name), progress, gr.Warning
+        url_or_file,
+        whisper_model_name,
+        Settings(topic, ollama_model_name),
+        progress,
+        gr.Warning,
     )
-    return pipeline.text("raw"), pipeline.text("corrected"), pipeline.diff, pipeline.summary
+    return (
+        pipeline.text("raw"),
+        pipeline.text("corrected"),
+        pipeline.diff,
+        pipeline.summary,
+    )
 
 
 def refresh_model(address, current):
@@ -474,6 +488,8 @@ def merge_bookmarks(
 
 
 def batch(
+    control,
+    preload,
     lines,
     collect,
     folder,
@@ -526,17 +542,31 @@ def batch(
         cpu_only,
     )
     try:
-        yield from run_series(
-            lines,
-            whisper,
-            token,
-            settings,
-            ((folder or "").strip() or ROOT) if collect else "",
-            combine,
-            title,
-            library,
-            progress,
+        control.pending = None
+        control.paths.clear()
+        control.ready.set()
+        control.notice = gr.Warning
+        control.prefetch = preload
+        yield from control.drive(
+            run_series(
+                lines,
+                whisper,
+                token,
+                settings,
+                ((folder or "").strip() or ROOT) if collect else "",
+                combine,
+                title,
+                library,
+                progress,
+            )
         )
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+
+
+def retry_batch_notes(control, progress=gr.Progress()):  # noqa: B008
+    try:
+        yield from retry_merge(control, library, progress)
     except ValueError as exc:
         raise gr.Error(str(exc)) from exc
 
@@ -635,7 +665,11 @@ with FFBlocks(title="FFNote") as demo:
             refresh = gr.Button("檢查模型")
             connection = gr.Textbox(label="Ollama 連線狀態", interactive=False)
             model = gr.Dropdown(
-                [], value=None, label="Ollama 模型", interactive=True, allow_custom_value=True
+                [],
+                value=None,
+                label="Ollama 模型",
+                interactive=True,
+                allow_custom_value=True,
             )
             with gr.Row():
                 correct = gr.Checkbox(True, label="校正 Corrector")
@@ -650,10 +684,15 @@ with FFBlocks(title="FFNote") as demo:
                 with gr.Group(visible=False) as advanced:
                     custom_role = gr.Textbox(label="校正角色 / 領域背景", max_lines=1)
                     custom_prompt = gr.Textbox(
-                        label="總結需求", lines=4, placeholder="例如：依照發言順序整理會議決議"
+                        label="總結需求",
+                        lines=4,
+                        placeholder="例如：依照發言順序整理會議決議",
                     )
                 mode.change(
-                    lambda m: (gr.update(visible=m == "簡易版"), gr.update(visible=m == "進階版")),
+                    lambda m: (
+                        gr.update(visible=m == "簡易版"),
+                        gr.update(visible=m == "進階版"),
+                    ),
                     mode,
                     [simple, advanced],
                 )
@@ -692,6 +731,11 @@ with FFBlocks(title="FFNote") as demo:
                 with gr.Tab("執行計時"):
                     timings = gr.Textbox(
                         label="步驟、狀態、耗時與起訖時間", lines=16, interactive=False
+                    )
+                    export_one = gr.Button("匯出本次效能 CSV")
+                    one_csv = gr.File(label="單片效能紀錄", interactive=False)
+                    export_one.click(
+                        lambda p: export_csv([getattr(p, "timing", None)]), session, one_csv
                     )
                 with gr.Tab("修正紀錄"):
                     diff = gr.Textbox(label="差異", lines=12, interactive=False)
@@ -769,9 +813,22 @@ with FFBlocks(title="FFNote") as demo:
                     )
                     combine = gr.Checkbox(label="完成後產生系列總筆記", interactive=True)
                     series_title = gr.Textbox(label="系列總筆記標題", value="系列總筆記")
+                    control = gr.State(Control())
+                    preload = gr.Checkbox(value=True, label="資源足夠時預下載下一部影片")
+                    with gr.Row():
+                        pause = gr.Button("暫停批次")
+                        resume = gr.Button("繼續批次")
+                        perf = gr.Button("匯出批次效能 CSV")
+                    state_label = gr.Markdown()
+                    perf_file = gr.File(label="批次效能紀錄", interactive=False)
+                    pause.click(Control.pause, control, state_label, queue=False)
+                    resume.click(Control.resume, control, state_label, queue=False)
+                    perf.click(lambda c: export_csv(c.paths), control, perf_file, queue=False)
                     launch = gr.Button("開始批次處理", variant="primary")
                     batch_log = gr.Textbox(label="批次進度與結果", lines=8, interactive=False)
                     series_body = gr.Markdown()
+                    retry_notes = gr.Button("重試本批總筆記")
+                    retry_notes.click(retry_batch_notes, control, [batch_log, series_body], **QUEUE)
                     download_buttons(series_body)
             status = gr.Markdown()
             file = gr.File(label="最新匯出（修改後請重新匯出）", interactive=False)
@@ -814,6 +871,8 @@ with FFBlocks(title="FFNote") as demo:
     ).success(
         batch,
         [
+            control,
+            preload,
             lines,
             collect,
             batch_folder,
@@ -876,7 +935,13 @@ with FFBlocks(title="FFNote") as demo:
         show_progress="hidden",
     )
     for key, field in preferences.items():
-        field.change(None, field, None, js=SAVE_PREFERENCE.replace("FIELD_NAME", key), queue=False)
+        field.change(
+            None,
+            field,
+            None,
+            js=SAVE_PREFERENCE.replace("FIELD_NAME", key),
+            queue=False,
+        )
     gr.Markdown(
         "此瀏覽器會記住語言、模型、API 位址與提示詞等偏好。影片來源、主題與 Token 不作為預設值。"
     )
@@ -965,7 +1030,10 @@ with FFBlocks(title="FFNote") as demo:
                 )
         download.click(partial(export, name), [session, box], file, **QUEUE)
     boxes[1].blur(
-        update_notes, [session, *boxes[1:], address], [summary, boxes[2], timings], **QUEUE
+        update_notes,
+        [session, *boxes[1:], address],
+        [summary, boxes[2], timings],
+        **QUEUE,
     )
 
     # Hidden trigger retains the named Gradio API and its original input order.

@@ -1,10 +1,14 @@
 """Ollama native API. The endpoint is scoped to a single pipeline invocation."""
 
+import hashlib
+import time
 from urllib.parse import urlsplit
 
 import requests
 
+from core.resilience import gate, memory, profile, warn
 from core.resources import cpu_only, threads
+from core.timing import metric, now
 
 LOCAL = "http://localhost:11434"
 
@@ -76,7 +80,11 @@ def list_models(address=""):
 
 
 def chat(address, payload, timeout):
-    if urlsplit(normalize_endpoint(address)).hostname in ("localhost", "127.0.0.1", "::1"):
+    if urlsplit(normalize_endpoint(address)).hostname in (
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    ):
         options = dict(payload.get("options", {}))
         if threads.get():
             options["num_thread"] = threads.get()
@@ -84,13 +92,80 @@ def chat(address, payload, timeout):
             options["num_gpu"] = 0
         if threads.get() or cpu_only.get():
             payload = {**payload, "options": options}
-    response = requests.post(
-        normalize_endpoint(address) + "/api/chat",
-        json=payload,
-        timeout=timeout,
-        allow_redirects=False,
-    )
-    if response.is_redirect is True:
-        raise requests.RequestException("Ollama API 要求重新導向，請填寫最終伺服器位址。")
-    response.raise_for_status()
-    return response
+    endpoint = normalize_endpoint(address)
+    local = urlsplit(endpoint).hostname in ("localhost", "127.0.0.1", "::1")
+    model = payload.get("model", "")
+    key = (endpoint, model, local and cpu_only.get())
+    for attempt, delay in enumerate((0, 3, 8, 20, 40), 1):
+        if delay:
+            warn(f"Ollama 連線異常，{delay} 秒後重試（{attempt - 1}/4）")
+            time.sleep(delay)
+        gate()
+        available = memory()
+        options = dict(payload.get("options", {}))
+        if model and (profile(key)[1] or (local and available is not None and available < 2048)):
+            options["num_batch"] = min(options.get("num_batch", 128), 128)
+        start, begin = now(), time.monotonic()
+        status = None
+        data = {}
+        ok = False
+        try:
+            response = requests.post(
+                endpoint + "/api/chat",
+                json={**payload, "options": options},
+                timeout=timeout,
+                allow_redirects=False,
+            )
+            status = response.status_code
+            if response.is_redirect is True:
+                raise requests.RequestException("Ollama API 要求重新導向，請填寫最終伺服器位址。")
+            response.raise_for_status()
+            if isinstance(response, requests.Response):
+                data = response.json()
+                if not isinstance(data, dict):
+                    data = {}
+            ok = True
+            return response
+        except (
+            requests.ConnectionError,
+            requests.Timeout,
+            requests.HTTPError,
+            requests.exceptions.ChunkedEncodingError,
+        ) as exc:
+            if isinstance(exc, requests.exceptions.SSLError) or (
+                isinstance(exc, requests.HTTPError) and status not in (408, 429, 500, 502, 503, 504)
+            ):
+                raise
+            profile(key, failed=True)
+            if attempt == 5:
+                raise
+        finally:
+
+            def number(name, data=data):
+                value = data.get(name)
+                return value if isinstance(value, (int, float)) and value > 0 else 0
+
+            count, duration = number("eval_count"), number("eval_duration")
+            speed = round(count * 1e9 / duration, 2) if duration else 0
+            slow = profile(key, speed if count >= 64 else None)[0]
+            metric(
+                start=start,
+                end=now(),
+                seconds=round(time.monotonic() - begin, 4),
+                model=model,
+                endpoint="local" if local else hashlib.sha256(endpoint.encode()).hexdigest()[:12],
+                status="完成" if ok else "失敗",
+                attempt=attempt,
+                http=status if isinstance(status, int) else None,
+                input_tokens=number("prompt_eval_count"),
+                output_tokens=count,
+                load_ms=number("load_duration") / 1e6,
+                prompt_ms=number("prompt_eval_duration") / 1e6,
+                eval_ms=duration / 1e6,
+                tokens_s=speed,
+                slow=slow,
+                available_mib=available,
+                num_batch=options.get("num_batch", "auto"),
+            )
+            if slow:
+                warn(f"{model} 降至 {speed} tokens/s，低於近期中位數四成，暫時降低推論批量")

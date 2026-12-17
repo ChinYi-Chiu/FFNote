@@ -1,5 +1,6 @@
 """Pack intact sections into bounded prompts and keep detailed first-pass notes."""
 
+from core.resilience import checkpoints
 from core.timing import report, step
 
 
@@ -22,6 +23,11 @@ def pack(parts, budget):
 
 
 def compose(parts, system, topic, address, model, chat, position=0.95):
+    with checkpoints("merge", [parts, system, topic, address, model]) as resume:
+        return _compose(parts, system, topic, address, model, chat, position, resume)
+
+
+def _compose(parts, system, topic, address, model, chat, position, resume):
     # UTF-8 bytes bound the input conservatively even for mixed scripts/formulae.
     budget = 4650 - len((system + topic).encode())
     if budget < 1200:
@@ -61,16 +67,23 @@ def compose(parts, system, topic, address, model, chat, position=0.95):
                     {"role": "user", "content": f"主題 {topic}\n{chunk}"},
                 ],
             }
-            with step(label):
+
+            def generate(payload=payload, label=label):
                 for limit in (payload["options"]["num_predict"], 4096):
-                    payload = {**payload, "options": {**payload["options"], "num_predict": limit}}
+                    payload = {
+                        **payload,
+                        "options": {**payload["options"], "num_predict": limit},
+                    }
                     data = chat(address, payload, 300).json()
                     answer = (data.get("message", {}).get("content") or "").strip()
                     if answer and data.get("done_reason") != "length":
                         break
                 else:
                     raise ValueError(f"{label} 回應空白或被截斷。請改用支援較長內容的模型。")
-                results.append(answer)
+                return answer
+
+            with step(label):
+                results.append(resume(f"{level}-{int(retry)}-{i}", generate))
         if not multiple:
             return results[0], detail
         if level == 1 and not detail:

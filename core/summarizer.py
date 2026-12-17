@@ -6,6 +6,7 @@ from typing import Any
 from requests import HTTPError
 
 from core.ollama import chat
+from core.resilience import checkpoints
 from core.synthesis import compose
 from core.timing import report, step
 
@@ -159,19 +160,39 @@ def summarize_chunks(
     strict: bool = False,
     address: str = "",
 ) -> dict[str, Any]:
+    inputs = [
+        corrected_chunks,
+        topic,
+        model_name,
+        prompt,
+        address,
+        CHUNK_NOTE_SYSTEM_PROMPT,
+        strict,
+    ]
+    with checkpoints("chunks", inputs) as resume:
+        return _summarize(corrected_chunks, topic, model_name, prompt, strict, address, resume)
+
+
+def _summarize(corrected_chunks, topic, model_name, prompt, strict, address, resume):
     chunk_notes = []
     all_points_text = []
 
     for i, chunk in enumerate(corrected_chunks):
-        report(0.75 + 0.07 * i / len(corrected_chunks), f"分段筆記 {i + 1}/{len(corrected_chunks)}")
+        report(
+            0.75 + 0.07 * i / len(corrected_chunks),
+            f"分段筆記 {i + 1}/{len(corrected_chunks)}",
+        )
         with step(f"分段筆記 {i + 1}/{len(corrected_chunks)}"):
-            note = summarize_single_chunk(
-                chunk,
-                topic=topic,
-                model_name=model_name,
-                prompt=prompt,
-                strict=strict,
-                address=address,
+            note = resume(
+                i,
+                lambda chunk=chunk: summarize_single_chunk(
+                    chunk,
+                    topic=topic,
+                    model_name=model_name,
+                    prompt=prompt,
+                    strict=strict,
+                    address=address,
+                ),
             )
         chunk_notes.append(note)
 
