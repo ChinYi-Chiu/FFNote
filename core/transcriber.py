@@ -5,8 +5,10 @@ from pathlib import Path
 import yt_dlp
 
 from core.config import AUDIO_DIR
+from core.guard import active
 from core.resources import cpu_only, ffmpeg_options, threads
 from core.timing import download_reporter, report, step
+from whisper_server.hardware import release
 
 
 def download_youtube_audio(url: str, force=False) -> dict:
@@ -105,13 +107,24 @@ def run_transcription(
     elif device is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    if compute_type is None:
-        compute_type = "float16" if device == "cuda" else "int8"
-
     from whisper_server.model_download import model_path
 
     with step("檢查或下載本機 Whisper 模型"):
         folder = model_path(model_size, download_reporter(0.14))
+    guard = active.get()
+    if guard:
+        if device == "cuda" and compute_type is None:
+            import ctranslate2
+
+            try:
+                if "float16" not in ctranslate2.get_supported_compute_types("cuda"):
+                    device = "cpu"
+            except (RuntimeError, ValueError):
+                device = "cpu"
+        device = guard.whisper_device(model_size, device == "cuda")
+    if compute_type is None:
+        compute_type = "float16" if device == "cuda" else "int8"
+
     with step("載入本機 Whisper 模型"):
         model = WhisperModel(
             folder,
@@ -119,8 +132,13 @@ def run_transcription(
             compute_type=compute_type,
             **({"cpu_threads": threads.get()} if threads.get() else {}),
         )
-    with step("本機語音偵測與轉錄"):
-        return infer(model, audio_path, language)
+    try:
+        if guard:
+            guard.check_whisper(device)
+        with step("本機語音偵測與轉錄"):
+            return infer(model, audio_path, language)
+    finally:
+        release(model)
 
 
 def infer(model, audio_path, language):

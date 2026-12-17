@@ -17,8 +17,10 @@ from threading import Lock, Thread
 from fastapi import Depends, FastAPI, HTTPException, Request
 
 if __package__:
+    from .hardware import release, server_guard, snapshot
     from .model_download import model_path
 else:
+    from hardware import release, server_guard, snapshot
     from model_download import model_path
 
 MODELS = ("large-v3-turbo", "large-v3", "medium", "small")
@@ -64,9 +66,19 @@ def health():
     }
 
 
+@app.get("/resources")
+def resources():
+    return {**snapshot(), "loaded": loaded, "busy": bool(queue.unfinished_tasks)}
+
+
 def unload():
     global model, loaded
+    previous = model
     model = loaded = None
+    try:
+        release(previous)
+    except RuntimeError:
+        logging.getLogger(__name__).warning("Whisper release failed", exc_info=True)
 
 
 @contextmanager
@@ -100,8 +112,10 @@ def transcribe(path, name, job):
         with timed(job, "檢查或下載模型"):
             folder = model_path(name, lambda text: job.update(detail=text))
         with timed(job, "載入模型至 GPU"):
+            server_guard(name, False, *job.get("budget", ()))
             model = WhisperModel(folder, device="cuda", compute_type="float16", num_workers=1)
         loaded = name
+    server_guard(name, True, *job.get("budget", ()))
     with timed(job, "語音偵測與轉錄"):
         return infer(path, job)
 
@@ -148,13 +162,23 @@ def worker():
         try:
             job.update(state="running")
             segments = transcribe(path, name, job)
+            info = snapshot()
+            if (
+                job.get("release_after")
+                or IDLE == 0
+                or (info["ram"] is not None and info["ram"] < 3072)
+                or any(g["free"] < 4096 for g in info["gpus"])
+            ):
+                unload()
             job.update(segments=segments, state="done", expires=time.monotonic() + 3600)
-        except Exception:
+        except Exception as exc:
             logging.getLogger(__name__).exception("Whisper inference failed")
             unload()
             job.update(
                 state="error",
-                error="轉錄失敗，請查看 Whisper 伺服器紀錄及 GPU 可用記憶體。",
+                error=str(exc)
+                if isinstance(exc, MemoryError) and str(exc).startswith("伺服器")
+                else "轉錄失敗，請查看 Whisper 伺服器紀錄及 GPU 可用記憶體。",
                 expires=time.monotonic() + 600,
             )
         finally:
@@ -169,7 +193,16 @@ Thread(target=worker, daemon=True).start()
 
 
 @app.post("/jobs")
-async def submit(request: Request, model: str, force: bool = False, language: str = "auto"):
+async def submit(
+    request: Request,
+    model: str,
+    force: bool = False,
+    language: str = "auto",
+    release_after: bool = False,
+    reserve_ram: int = 0,
+    reserve_vram: int = 0,
+    cap: int = 0,
+):
     if language not in ("auto", "en", "ja"):
         raise HTTPException(400, "不支援的辨識語言")
     if model not in MODELS:
@@ -206,6 +239,8 @@ async def submit(request: Request, model: str, force: bool = False, language: st
             token = secrets.token_hex(16)
             jobs[token] = {
                 "key": key,
+                "release_after": release_after,
+                "budget": (reserve_ram, reserve_vram, cap),
                 "language": None if language == "auto" else language,
                 "state": "queued",
                 "progress": 0,
@@ -224,5 +259,6 @@ def status(token: str):
         if token not in jobs:
             raise HTTPException(404, "找不到任務或已過期")
         result = jobs[token].copy()
+        result.pop("budget", None)
     result.pop("key")
     return result

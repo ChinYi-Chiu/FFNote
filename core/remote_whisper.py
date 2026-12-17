@@ -8,6 +8,7 @@ from urllib.parse import urlencode, urlsplit
 
 import requests
 
+from core.guard import active
 from core.resources import ffmpeg_options
 from core.timing import remote_timings, step
 
@@ -149,11 +150,21 @@ class AudioUpload:
 
 
 def submit_part(session, part, address, token, name, force, progress, language=None):
+    params = {"model": name, "force": force, "language": language or "auto"}
+    guard = active.get()
+    if guard and (guard.budget.background or guard.budget.shared):
+        params["release_after"] = True
+        if guard.budget.shared:
+            params.update(
+                cap=int(guard.budget.cap),
+                reserve_ram=int(guard.budget.ram),
+                reserve_vram=int(guard.budget.reserve),
+            )
     with step("上傳音訊"), part.open("rb") as f:
         job = request(
             address,
             token,
-            "/jobs?" + urlencode({"model": name, "force": force, "language": language or "auto"}),
+            "/jobs?" + urlencode(params),
             AudioUpload(f, part.stat().st_size, progress),
             session=session,
             timeout=(10, 180),

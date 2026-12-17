@@ -174,6 +174,7 @@ def export_csv(paths):
         "tokens_s",
         "available_mib",
         "num_batch",
+        "num_ctx",
         "slow",
     ]
     with NamedTemporaryFile(

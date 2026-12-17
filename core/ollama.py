@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+from core.guard import active
 from core.resilience import gate, memory, profile, warn
 from core.resources import cpu_only, threads
 from core.timing import metric, now
@@ -101,6 +102,18 @@ def chat(address, payload, timeout):
             warn(f"Ollama 連線異常，{delay} 秒後重試（{attempt - 1}/4）")
             time.sleep(delay)
         gate()
+        guard = active.get()
+        if guard and model:
+            try:
+                plan = guard.plan(endpoint, model)
+            except ValueError as exc:
+                raise requests.RequestException(str(exc)) from exc
+            payload = {
+                **payload,
+                "options": {**payload.get("options", {}), **plan},
+            }
+            if guard.owned:
+                payload["keep_alive"] = "5s"
         available = memory()
         options = dict(payload.get("options", {}))
         if model and (profile(key)[1] or (local and available is not None and available < 2048)):
@@ -124,6 +137,10 @@ def chat(address, payload, timeout):
                 data = response.json()
                 if not isinstance(data, dict):
                     data = {}
+            if guard and not guard.sampled:
+                # Sample again on the request after initial load, even on a fast GPU.
+                guard.sampled = True
+                guard.checked = float("-inf")
             ok = True
             return response
         except (
@@ -165,6 +182,7 @@ def chat(address, payload, timeout):
                 tokens_s=speed,
                 slow=slow,
                 available_mib=available,
+                num_ctx=options.get("num_ctx", "auto"),
                 num_batch=options.get("num_batch", "auto"),
             )
             if slow:

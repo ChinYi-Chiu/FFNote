@@ -8,7 +8,9 @@ cpu_only = ContextVar("ffnote_cpu_only", default=False)
 
 
 @contextmanager
-def limits(count=0, cpu=False):
+def limits(count=0, cpu=False, budget=None):
+    if budget:
+        count = budget.thread_count(count)
     n = threads.set(max(0, min(32, int(count))))
     flag = cpu_only.set(cpu)
     try:

@@ -4,7 +4,7 @@
 
 ## 更新辨識語言與進度回報
 
-停止舊服務，更新同一資料夾的 `server.py` 和 `model_download.py`，保留原有的 .venv、啟動環境變數與模型快取。用原服務帳號執行 `bash start.sh`。確認 `/health` 回傳的 languages 包含 auto、en、ja。舊客戶端不傳 language 時沿用 auto。
+停止舊服務，更新同一資料夾的 `server.py`、`hardware.py` 和 `model_download.py`，保留原有的 .venv、啟動環境變數與模型快取。用原服務帳號執行 `bash start.sh`。確認 `/health` 回傳的 languages 包含 auto、en、ja。舊客戶端不傳 language 時沿用 auto。
 
 `POST /jobs?model=small&language=ja` 可指定日文，英文使用 en。快取會區分語言。查詢任務的 detail 會回報下載、載入及辨識狀態，timings 會列出已結束的模型準備、GPU 載入及推論步驟。已在 GPU 的模型會跳過下載和載入。下載細節依 Hugging Face 套件版本及傳輸方式而異。
 
@@ -57,3 +57,18 @@ bash start.sh
 ```
 
 請沿用原本啟動服務的使用者及模型快取位置。更新 PyAV 不會刪除已下載的模型。
+
+
+## 保留伺服器記憶體
+
+新版提供 `GET /resources`，使用與 `/health` 相同的 Token 驗證。它只列出主機 RAM、NVIDIA 顯存（MiB）、目前模型與忙碌狀態。Linux 可從 `/proc/meminfo` 讀取記憶體，無須安裝額外服務。
+
+服務預設保留 RAM 和顯存各 1024 MiB。想提高保留量，可在啟動前設定，例如：
+
+```bash
+export WHISPER_RESERVE_RAM_MIB=1536
+export WHISPER_RESERVE_VRAM_MIB=2048
+bash start.sh
+```
+
+啟動模型前與轉錄前都會檢查。客戶端只能提高保留值。若工作要求釋放、可用 RAM 低於 3072 MiB、任一張卡剩餘顯存低於 4096 MiB，或設定了零閒置時間，工作程序會先釋放 Whisper 再回報完成。其餘情況沿用閒置時間。已完成任務的快取命中不會中斷其他人正在執行的工作。

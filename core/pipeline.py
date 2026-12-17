@@ -18,6 +18,7 @@ from core.corrector import (
     subtitle_batches,
     validate_correction,
 )
+from core.guard import Budget, context_size, manage
 from core.ollama import chat
 from core.remote_whisper import remote_transcribe
 from core.resources import limits
@@ -59,6 +60,7 @@ class Settings:
     speakers: tuple[str, ...] = ()
     threads: int = 0
     cpu_only: bool = False
+    budget: Budget | None = None
 
 
 @lru_cache(maxsize=2)
@@ -181,7 +183,10 @@ def translate_segments(segments, settings, progress):
 
 def notes(segments, settings):
     result = summarize_chunks(
-        build_chunks(segments),
+        build_chunks(
+            segments,
+            max_chars=550 if context_size(settings.address, settings.model) == 4096 else 1200,
+        ),
         settings.topic,
         settings.model,
         prompt=settings.prompt
@@ -378,7 +383,8 @@ class Pipeline:
 
     def run(self, source, whisper, settings, progress, warn, stage="auto", token=""):
         with (
-            limits(settings.threads, settings.cpu_only),
+            limits(settings.threads, settings.cpu_only, settings.budget),
+            manage(settings.budget, settings.whisper_address, token),
             execution(self, progress) as report,
         ):
             from core.timing import set_warning
@@ -463,9 +469,10 @@ class Pipeline:
             return
         self._downstream(progress, warn, online, stage)
 
-    def downstream(self, progress, warn, online=None, stage="auto"):
+    def downstream(self, progress, warn, online=None, stage="auto", token=""):
         with (
-            limits(self.settings.threads, self.settings.cpu_only),
+            limits(self.settings.threads, self.settings.cpu_only, self.settings.budget),
+            manage(self.settings.budget, self.settings.whisper_address, token),
             execution(self, progress) as report,
         ):
             self._downstream(report, warn, online, stage)

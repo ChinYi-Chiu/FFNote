@@ -1,11 +1,14 @@
 import json
 from base64 import b64encode
+from dataclasses import replace
 from functools import partial
 
 import gradio as gr
 
 from core.bookmarks import routes
 from core.corrector import get_ollama_models
+from core.guard import MODES, Budget
+from core.guard import inspect as inspect_resources
 from core.library import ROOT, Library, synthesize
 from core.notes_export import SCOPES, render_pdf, select_notes
 from core.ollama import list_models, normalize_endpoint
@@ -136,6 +139,11 @@ def make_settings(
     speaker_names,
     thread_limit,
     cpu_only,
+    resource_mode,
+    cap,
+    reserve,
+    ram_floor,
+    shared,
 ):
     advanced = mode == "進階版"
     role = custom_role.strip() if advanced else preset_role
@@ -167,6 +175,7 @@ def make_settings(
         speakers=speakers,
         threads=int(thread_limit),
         cpu_only=cpu_only,
+        budget=Budget(resource_mode, cap, reserve, ram_floor, shared),
     )
 
 
@@ -195,6 +204,11 @@ def start(
     speaker_names,
     thread_limit,
     cpu_only,
+    resource_mode,
+    cap,
+    reserve,
+    ram_floor,
+    shared,
     raw,
     corrected,
     translated,
@@ -227,6 +241,11 @@ def start(
         speaker_names,
         thread_limit,
         cpu_only,
+        resource_mode,
+        cap,
+        reserve,
+        ram_floor,
+        shared,
     )
     try:
         for name, text in zip(TRACKS, (raw, corrected, translated)):
@@ -247,7 +266,22 @@ def start(
     )
 
 
-def update_notes(pipeline, corrected, translated, address, progress=gr.Progress()):  # noqa: B008
+def update_notes(
+    pipeline,
+    corrected,
+    translated,
+    address,
+    whisper_address,
+    token,
+    thread_limit,
+    cpu_only,
+    resource_mode,
+    cap,
+    reserve,
+    ram_floor,
+    shared,
+    progress=gr.Progress(),  # noqa: B008
+):
     try:
         save(pipeline, "corrected", corrected)
         if not pipeline or not pipeline.dirty:
@@ -256,7 +290,14 @@ def update_notes(pipeline, corrected, translated, address, progress=gr.Progress(
         if normalize_endpoint(address) != pipeline.settings.address:
             gr.Warning("已暫存修改。Ollama 位址已變更，請檢查模型並按開始以更新筆記與翻譯。")
             return gr.skip(), gr.skip(), gr.skip()
-        pipeline.downstream(progress, gr.Warning)
+        pipeline.settings = replace(
+            pipeline.settings,
+            threads=int(thread_limit),
+            cpu_only=cpu_only,
+            whisper_address=whisper_address.strip(),
+            budget=Budget(resource_mode, cap, reserve, ram_floor, shared),
+        )
+        pipeline.downstream(progress, gr.Warning, token=token)
         return pipeline.summary, pipeline.text("translated"), display(pipeline.timing)
     except ValueError as exc:
         raise gr.Error(str(exc)) from exc
@@ -400,6 +441,12 @@ def restore_preferences(raw):
         value = data.get(key, default)
         if key == "model":
             values[key] = value if isinstance(value, str) else None
+        elif key in ("cap", "reserve", "ram_floor"):
+            values[key] = (
+                value if type(value) is int and field.minimum <= value <= field.maximum else default
+            )
+        elif key == "resource_mode":
+            values[key] = value if value in MODES else default
         elif key == "thread_limit":
             values[key] = value if type(value) is int and 0 <= value <= 16 else 0
         elif isinstance(default, bool):
@@ -464,8 +511,15 @@ def merge_bookmarks(
     mode,
     preset,
     custom,
+    whisper_address,
+    token,
     thread_limit,
     cpu_only,
+    resource_mode,
+    cap,
+    reserve,
+    ram_floor,
+    shared,
     progress=gr.Progress(),  # noqa: B008
 ):
     endpoint = checked_endpoint(address, checked)
@@ -481,7 +535,10 @@ def merge_bookmarks(
             progress,
             prompt=custom if mode == "進階版" else PROMPTS[preset],
             threads=thread_limit,
+            whisper=whisper_address,
+            token=token,
             cpu_only=cpu_only,
+            budget=Budget(resource_mode, cap, reserve, ram_floor, shared),
         )
     except Exception as exc:
         raise gr.Error(f"彙整失敗 · {exc}") from exc
@@ -516,6 +573,11 @@ def batch(
     speaker_names,
     thread_limit,
     cpu_only,
+    resource_mode,
+    cap,
+    reserve,
+    ram_floor,
+    shared,
     progress=gr.Progress(),  # noqa: B008
 ):
     settings = make_settings(
@@ -540,6 +602,11 @@ def batch(
         speaker_names,
         thread_limit,
         cpu_only,
+        resource_mode,
+        cap,
+        reserve,
+        ram_floor,
+        shared,
     )
     try:
         control.pending = None
@@ -564,9 +631,11 @@ def batch(
         raise gr.Error(str(exc)) from exc
 
 
-def retry_batch_notes(control, progress=gr.Progress()):  # noqa: B008
+def retry_batch_notes(control, whisper_address, token, progress=gr.Progress()):  # noqa: B008
     try:
-        yield from retry_merge(control, library, progress)
+        if control.pending and control.pending[2].whisper_address != whisper_address.strip():
+            raise ValueError("請還原本批 Whisper 位址再重試。")
+        yield from retry_merge(control, library, progress, token)
     except ValueError as exc:
         raise gr.Error(str(exc)) from exc
 
@@ -704,6 +773,33 @@ with FFBlocks(title="FFNote") as demo:
                     info="每部影片獨立分組。可能認錯，請核對原稿中的【名稱】。",
                 )
             with gr.Accordion("資源限制（實驗）", open=False):
+                resource_mode = gr.Radio(
+                    MODES,
+                    value=MODES[0],
+                    label="資源管理",
+                    info="背景模式降低推論批量、縮短上下文並停用預下載。沿用舊版會略過新增的用量檢查。",
+                )
+                cap = gr.Slider(
+                    0,
+                    49152,
+                    value=0,
+                    step=256,
+                    label="單一模型顯存預算（MiB，0 自動）",
+                    info="估算值，無法強制限制驅動程式配置。",
+                )
+                reserve = gr.Slider(0, 16384, value=1536, step=256, label="保留顯存（MiB）")
+                ram_floor = gr.Slider(512, 32768, value=1536, step=256, label="保留系統 RAM（MiB）")
+                shared = gr.Checkbox(
+                    False,
+                    label="遠端 Whisper 與 Ollama 共用同一台主機及 GPU",
+                    info="勾選後依新版 Whisper 服務的資源資訊評估遠端 Ollama。未勾選時上述預算僅用於本機。",
+                )
+                resource_inputs = [resource_mode, cap, reserve, ram_floor, shared]
+                probe = gr.Button("檢查可用資源")
+                resources_text = gr.Textbox(label="資源快照", interactive=False)
+                probe.click(
+                    inspect_resources, [whisper_address, token], resources_text, queue=False
+                )
                 thread_limit = gr.Slider(
                     0,
                     16,
@@ -828,7 +924,12 @@ with FFBlocks(title="FFNote") as demo:
                     batch_log = gr.Textbox(label="批次進度與結果", lines=8, interactive=False)
                     series_body = gr.Markdown()
                     retry_notes = gr.Button("重試本批總筆記")
-                    retry_notes.click(retry_batch_notes, control, [batch_log, series_body], **QUEUE)
+                    retry_notes.click(
+                        retry_batch_notes,
+                        [control, whisper_address, token],
+                        [batch_log, series_body],
+                        **QUEUE,
+                    )
                     download_buttons(series_body)
             status = gr.Markdown()
             file = gr.File(label="最新匯出（修改後請重新匯出）", interactive=False)
@@ -852,8 +953,11 @@ with FFBlocks(title="FFNote") as demo:
             mode,
             preset_prompt,
             custom_prompt,
+            whisper_address,
+            token,
             thread_limit,
             cpu_only,
+            *resource_inputs,
         ],
         [combined_title, preview],
         **QUEUE,
@@ -899,6 +1003,7 @@ with FFBlocks(title="FFNote") as demo:
             speaker_names,
             thread_limit,
             cpu_only,
+            *resource_inputs,
         ],
         [batch_log, series_body],
         **QUEUE,
@@ -909,6 +1014,11 @@ with FFBlocks(title="FFNote") as demo:
     refresh.click(refresh_model, [address, model], model_outputs)
     # Keep preferences scoped to this browser and origin. Never include input media or tokens.
     preferences = {
+        "resource_mode": resource_mode,
+        "cap": cap,
+        "reserve": reserve,
+        "ram_floor": ram_floor,
+        "shared": shared,
         "thread_limit": thread_limit,
         "cpu_only": cpu_only,
         "whisper": whisper,
@@ -1005,6 +1115,7 @@ with FFBlocks(title="FFNote") as demo:
             speaker_names,
             thread_limit,
             cpu_only,
+            *resource_inputs,
             *boxes,
         ],
         [session, *boxes, diff, summary, file, status, runs, stage, timings],
@@ -1024,14 +1135,32 @@ with FFBlocks(title="FFNote") as demo:
             if name == "corrected":
                 event.then(
                     update_notes,
-                    [session, *boxes[1:], address],
+                    [
+                        session,
+                        *boxes[1:],
+                        address,
+                        whisper_address,
+                        token,
+                        thread_limit,
+                        cpu_only,
+                        *resource_inputs,
+                    ],
                     [summary, boxes[2], timings],
                     **QUEUE,
                 )
         download.click(partial(export, name), [session, box], file, **QUEUE)
     boxes[1].blur(
         update_notes,
-        [session, *boxes[1:], address],
+        [
+            session,
+            *boxes[1:],
+            address,
+            whisper_address,
+            token,
+            thread_limit,
+            cpu_only,
+            *resource_inputs,
+        ],
         [summary, boxes[2], timings],
         **QUEUE,
     )

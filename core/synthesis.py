@@ -1,5 +1,6 @@
 """Pack intact sections into bounded prompts and keep detailed first-pass notes."""
 
+from core.guard import context_size
 from core.resilience import checkpoints
 from core.timing import report, step
 
@@ -23,13 +24,15 @@ def pack(parts, budget):
 
 
 def compose(parts, system, topic, address, model, chat, position=0.95):
-    with checkpoints("merge", [parts, system, topic, address, model]) as resume:
+    ctx = context_size(address, model)
+    with checkpoints("merge", [parts, system, topic, address, model, ctx]) as resume:
         return _compose(parts, system, topic, address, model, chat, position, resume)
 
 
 def _compose(parts, system, topic, address, model, chat, position, resume):
     # UTF-8 bytes bound the input conservatively even for mixed scripts/formulae.
-    budget = 4650 - len((system + topic).encode())
+    ctx = context_size(address, model)
+    budget = (2050 if ctx == 4096 else 4650) - len((system + topic).encode())
     if budget < 1200:
         raise ValueError("主題或提示詞太長，請縮短後再試。")
     groups = pack(parts, budget)
@@ -59,7 +62,7 @@ def _compose(parts, system, topic, address, model, chat, position, resume):
                 "think": False,
                 "options": {
                     "temperature": 0.2,
-                    "num_ctx": 8192,
+                    "num_ctx": ctx,
                     "num_predict": 1536 if multiple else 3072,
                 },
                 "messages": [
@@ -68,8 +71,12 @@ def _compose(parts, system, topic, address, model, chat, position, resume):
                 ],
             }
 
-            def generate(payload=payload, label=label):
+            available = ctx - len((instruction + topic + chunk).encode()) - 128
+
+            def generate(payload=payload, label=label, available=available):
                 for limit in (payload["options"]["num_predict"], 4096):
+                    if ctx == 4096:
+                        limit = min(limit, available)
                     payload = {
                         **payload,
                         "options": {**payload["options"], "num_predict": limit},

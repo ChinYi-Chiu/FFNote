@@ -132,9 +132,11 @@ def _process(
                     or not control.prefetch
                     or index >= len(sources)
                     or not sources[index].startswith(("https://", "http://"))
+                    or (settings.budget and settings.budget.background)
                     or settings.cpu_only
                     or settings.threads
-                    or (memory() or 0) < 2048
+                    or (memory() or 0)
+                    < max(2048, settings.budget.ram + 512 if settings.budget else 0)
                 ):
                     return
                 try:
@@ -175,12 +177,12 @@ def _process(
         gate()
         log.append(f"總筆記納入 {len(items)}/{len(sources)} 部")
         if items:
-            yield from _merge((items, title, settings, folder, log), library, progress)
+            yield from _merge((items, title, settings, folder, log), library, progress, token)
             return
     yield "\n".join(log + ["批次結束，單片結果請到歷史紀錄查看。"]), body
 
 
-def _merge(pending, library, progress):
+def _merge(pending, library, progress, token):
     items, title, settings, folder, log = pending
     control = current.get()
     if control:
@@ -197,6 +199,9 @@ def _merge(pending, library, progress):
             prompt=settings.prompt,
             threads=settings.threads,
             cpu_only=settings.cpu_only,
+            budget=settings.budget,
+            whisper=settings.whisper_address,
+            token=token,
         )
         if control:
             control.pending = None
@@ -210,8 +215,8 @@ def _merge(pending, library, progress):
     yield "\n".join(log + ["批次結束，單片結果請到歷史紀錄查看。"]), body
 
 
-def retry_merge(control, library, progress):
+def retry_merge(control, library, progress, token=""):
     if not control.pending:
         raise ValueError("本頁沒有待重試的批次總筆記。")
     control.ready.set()
-    yield from control.drive(_merge(control.pending, library, progress))
+    yield from control.drive(_merge(control.pending, library, progress, token))
