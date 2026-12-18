@@ -129,6 +129,35 @@ class BookmarkPageTest(unittest.TestCase):
             suggest_order(titles, "", "demo", self.root)
         self.assertEqual(chat.call_count, 4)
 
+    @patch("core.bookmarks.list_models", return_value=["demo"])
+    @patch("core.bookmarks.synthesize")
+    def test_merge_progress_isolated_and_cleaned(self, merge, models):
+        keys = [self.lib.save("", title, "內容") for title in ("甲", "乙")]
+        with TestClient(FastAPI(routes=routes(self.lib, {}))) as client:
+            page = client.get("/bookmarks").text
+            self.assertNotIn('href="/rd"', page)
+            self.assertEqual(client.get("/rd").status_code, 200)
+            self.assertEqual(client.post("/bookmarks/progress", json={}).status_code, 403)
+            client.headers["X-FFNote"] = re.search(r'<script nonce="([^"]+)"', page)[1]
+
+            def status(job):
+                return client.post("/bookmarks/progress", json={"job": job}).json()["stage"]
+
+            def run(*args, **kwargs):
+                args[4](0.95, desc="整合筆記 · 第 1 輪 2/5")
+                self.assertIn("2/5", status("one"))
+                self.assertIsNone(status("two"))
+                if failed:
+                    raise ValueError("整合失敗")
+                return "完成"
+
+            merge.side_effect = run
+            data = {"keys": keys, "preferences": {"model": "demo"}, "job": "one"}
+            for failed in (True, False):
+                result = client.post("/bookmarks/merge", json=data)
+                self.assertEqual(result.status_code, 400 if failed else 200)
+                self.assertIsNone(status("one"))
+
     def test_companion_page(self):
         key = self.lib.save(None, "原稿", "## 重點\n\n<script>alert(1)</script>")
         with TestClient(FastAPI(routes=routes(self.lib, {}))) as client:

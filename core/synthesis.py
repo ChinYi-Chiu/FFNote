@@ -46,6 +46,10 @@ def _compose(parts, system, topic, address, model, chat, position, resume):
         results = []
         for i, chunk in enumerate(groups, 1):
             label = f"整合筆記 · 第 {level} 輪 {i}/{len(groups)}"
+            if retry:
+                label += "（重新精簡）"
+            elif not multiple:
+                label += "（生成最終摘要）"
             report(position, label)
             instruction = (
                 system

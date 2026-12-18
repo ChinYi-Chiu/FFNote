@@ -940,6 +940,20 @@ with FFBlocks(title="FFNote") as demo:
                     perf.click(lambda c: export_csv(c.paths), control, perf_file, queue=False)
                     launch = gr.Button("開始批次處理", variant="primary")
                     batch_log = gr.Textbox(label="批次進度與結果", lines=8, interactive=False)
+                    batch_log.change(
+                        None,
+                        batch_log,
+                        None,
+                        show_progress="hidden",
+                        js=r"""(text) => {
+                          const lines = (text || "").split("\n");
+                          const previous = window.ffnoteBatch || [];
+                          const start = previous.every((v,i) => lines[i] === v) ? previous.length : 0;
+                          window.ffnoteBatch = lines;
+                          for (const line of lines.slice(start))
+                            if (/失敗|⚠|Whisper 停止/.test(line)) window.ffnoteError?.(line);
+                        }""",
+                    )
                     series_body = gr.Markdown()
                     retry_notes = gr.Button("重試本批總筆記")
                     retry_notes.click(
@@ -954,6 +968,7 @@ with FFBlocks(title="FFNote") as demo:
 
     book_outputs = [selected_runs, picks, folder, batch_folder, save_folder]
     demo.load(None, js=(Path(__file__).parent / "core/theme.js").read_text(encoding="utf8"))
+    demo.load(None, js=(Path(__file__).parent / "core/rd.js").read_text(encoding="utf8"))
     demo.load(refresh_library, None, book_outputs)
     refresh_notes.click(refresh_library, None, book_outputs)
     series_tab.select(refresh_library, None, book_outputs, show_progress="hidden")

@@ -419,6 +419,13 @@
         justify-content: flex-end;
         margin-top: 22px;
       }
+      #mergeProgress {
+        position: fixed; bottom: 20px; right: 20px; z-index: 5;
+        width: min(400px, 90vw); padding: 16px; border-radius: 12px;
+        background: var(--pale); border: 1px solid var(--green);
+        box-shadow: 0 6px 24px #0002;
+      }
+      #mergeProgress progress { width: 100%; accent-color: var(--green); margin: 8px 0; }
       #toast {
         position: fixed;
         bottom: 20px;
@@ -542,6 +549,11 @@
       </div>
     </main>
     <div id="menu" hidden></div>
+    <section id="mergeProgress" hidden aria-label="總筆記進度">
+      <strong id="mergeStage" role="status"></strong>
+      <progress id="mergeBar" aria-label="本輪已完成組數"></progress>
+      <small id="mergeTime"></small>
+    </section>
     <div id="toast" role="status" hidden></div>
     <dialog id="tools" aria-labelledby="toolsTitle">
       <h2 id="toolsTitle">主題與備份</h2>
@@ -601,6 +613,7 @@
     <script nonce="__TOKEN__">
       "use strict";
       (__THEME_JS__)();
+      (__RD_JS__)();
       const $ = (id) => document.getElementById(id);
       const icons = {
         all: "M3 4h7v7H3zM14 4h7v7h-7zM3 15h7v6H3zM14 15h7v6h-7z",
@@ -887,7 +900,10 @@
             draw();
             box.scrollTop = 0;
           } catch (e) {
-            if (!closed) $("reason").textContent = e.message;
+            if (!closed) {
+              $("reason").textContent = e.message;
+              window.ffnoteError(e.message);
+            }
           } finally {
             if (!closed) lock(false);
           }
@@ -1121,6 +1137,48 @@
         a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 60000);
       }
+      function monitorMerge(job, count) {
+        const panel = $("mergeProgress"), bar = $("mergeBar");
+        const start = performance.now();
+        let stopped = false, timer, last = start;
+        function stage(text) {
+          $("mergeStage").textContent = text;
+          const group = text.match(/第 \d+ 輪 (\d+)\/(\d+)/);
+          if (group && +group[2] > 1) {
+            bar.max = +group[2];
+            bar.value = +group[1] - 1;
+          } else bar.removeAttribute("value");
+        }
+        function tick() {
+          const now = performance.now();
+          $("mergeTime").textContent = count + " 份筆記 · 累計 " + Math.floor((now-start)/1000) +
+            " 秒" + (now-last > 7000 ? " · 暫時收不到進度，等待連線" : "");
+        }
+        async function poll() {
+          try {
+            const data = await api("progress", {job});
+            if (stopped) return;
+            if (data.stage) {
+              last = performance.now();
+              stage(data.stage);
+            }
+          } catch {
+            // A missed update must not interrupt the merge request.
+          }
+          if (!stopped) timer = setTimeout(poll, 1500);
+        }
+        stage("準備彙整總筆記");
+        tick();
+        panel.hidden = false;
+        const clock = setInterval(tick, 1000);
+        timer = setTimeout(poll, 400);
+        return () => {
+          stopped = true;
+          clearInterval(clock);
+          clearTimeout(timer);
+          panel.hidden = true;
+        };
+      }
       $("merge").onclick = async () => {
         if (draft && !confirm("要捨棄尚未收藏的總筆記嗎？")) return;
         const preferences = JSON.parse(localStorage.getItem("ffnote.preferences.v1") || "{}");
@@ -1129,15 +1187,19 @@
         const keys = r.keys;
         busy = true;
         controls();
+        const job = crypto.getRandomValues(new Uint32Array(4)).join("-");
+        const stop = monitorMerge(job, keys.length);
         $("status").textContent = "正在整理筆記…";
         try {
-          const data = await api("merge", { keys, title: r.name, preferences });
+          const data = await api("merge", { job, keys, title: r.name, preferences });
           readId++;
           current = null;
           draft = { title: r.name, body: data.body };
           render();
           showNote(data.html);
+          toast("總筆記彙整完成");
         } finally {
+          stop();
           busy = false;
           controls();
           $("status").textContent = "";
@@ -1161,6 +1223,7 @@
           if (request !== runRequest || !editor.open) return;
           for (const [label, key] of runs) source.add(new Option("歷史紀錄 · " + label, key));
         } catch (error) {
+          window.ffnoteError(error.message);
           $("noteError").textContent = "無法讀取歷史紀錄，仍可自行撰寫。";
         }
       };
@@ -1190,6 +1253,7 @@
           $("query").value = "";
           await read(id);
         } catch (error) {
+          window.ffnoteError(error.message);
           if (editor.open) $("noteError").textContent = error.message;
           else toast("已收藏，請重新整理清單");
         } finally {
@@ -1221,6 +1285,7 @@
         try {
           status.textContent = await work();
         } catch (error) {
+          window.ffnoteError(error.message);
           status.textContent = error.message;
         } finally {
           $("backup").disabled = $("restore").disabled = false;

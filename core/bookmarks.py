@@ -78,11 +78,25 @@ def routes(library, prompts):
     token = secrets.token_urlsafe()
     merge_lock = Lock()
 
+    active = {}
+    progress_lock = Lock()
+
+    @router.get("/rd", include_in_schema=False)
+    def experiments():
+        return HTMLResponse(
+            Path(__file__).with_name("rd.html").read_text(encoding="utf8"),
+            headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY"},
+        )
+
     @router.get("/bookmarks", include_in_schema=False)
     def page():
         template = Path(__file__).with_name("bookmarks.html").read_text(encoding="utf8")
         return HTMLResponse(
-            template.replace("__TOKEN__", token).replace(
+            template.replace(
+                "__RD_JS__", Path(__file__).with_name("rd.js").read_text(encoding="utf8")
+            )
+            .replace("__TOKEN__", token)
+            .replace(
                 "__THEME_JS__", Path(__file__).with_name("theme.js").read_text(encoding="utf8")
             ),
             headers={
@@ -104,7 +118,26 @@ def routes(library, prompts):
         keys = data.get("keys", [])
         folder = data.get("folder", ROOT)
         title = data.get("title", "")
+        job = data.get("job")
+        registered = False
+
+        def progress(_fraction, desc):
+            if registered:
+                with progress_lock:
+                    active[job] = desc
+
         try:
+            if action == "progress":
+                with progress_lock:
+                    return {"stage": active.get(job)}
+            if action == "merge" and job:
+                if not isinstance(job, str) or len(job) > 80:
+                    raise ValueError("彙整識別碼錯誤")
+                with progress_lock:
+                    if job in active:
+                        raise ValueError("彙整工作已在執行")
+                    active[job] = "檢查 Ollama 模型"
+                    registered = True
             if action == "export":
                 return export_library(library)
             if action == "check-import":
@@ -170,6 +203,7 @@ def routes(library, prompts):
                     if prefs.get("mode") == "進階版"
                     else prompts.get(prefs.get("preset_prompt"), "")
                 )
+                progress(0, "等待彙整佇列")
                 with merge_lock:
                     if action == "analyze":
                         titles = {n["id"]: n["title"] for n in library.catalog()["notes"]}
@@ -183,6 +217,7 @@ def routes(library, prompts):
                             prefs.get("thread_limit", 0),
                             prefs.get("cpu_only", False),
                         )
+                    progress(0, "讀取所選筆記")
                     items = library.read(keys)
                     prompt = "按資料編號順序整理，保留前後概念的連貫性和先備知識。\n" + prompt
                     body = synthesize(
@@ -190,18 +225,24 @@ def routes(library, prompts):
                         title,
                         address,
                         model,
-                        lambda *a, **k: None,
+                        progress,
                         root=library.path.parent,
                         prompt=prompt,
                         threads=prefs.get("thread_limit", 0),
                         cpu_only=prefs.get("cpu_only", False),
                     )
+                progress(1, "排版總筆記")
                 return {"body": body, "html": reader(body)}
             else:
                 raise HTTPException(404)
             return library.catalog()
         except (ValueError, KeyError, TypeError, IndexError, requests.RequestException) as exc:
             raise HTTPException(400, str(exc)) from exc
+
+        finally:
+            if registered:
+                with progress_lock:
+                    active.pop(job, None)
 
     assets = Path(__file__).parent / "vendor" / "katex"
     return [*router.routes, Mount("/bookmarks/katex", app=StaticFiles(directory=assets))]

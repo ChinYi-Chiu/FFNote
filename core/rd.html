@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FFNote RD</title>
+<style>body{font:17px/1.6 system-ui;max-width:36rem;margin:10vh auto;padding:1rem;color-scheme:light dark;background:Canvas;color:CanvasText}label{font-weight:bold}</style>
+<h1>FFNote RD · 實驗功能</h1>
+<label><input type="checkbox" id="errors"> 保留錯誤與警告彈窗</label>
+<p>只影響這個瀏覽器中相同網址的 FFNote。主頁和書籤頁會顯示新訊息，按「取消」才會清除。取消不會停止工作。</p>
+<output id="state"></output>
+<script>
+const toggle = document.getElementById("errors");
+const key = "ffnote.rd.errors";
+const show = () => document.getElementById("state").textContent = toggle.checked ? "已啟用" : "已關閉";
+toggle.checked = localStorage.getItem(key) === "1";
+toggle.onchange = () => {
+  if (toggle.checked) localStorage.setItem(key, "1");
+  else localStorage.removeItem(key);
+  show();
+};
+show();
+</script>
+</html>
