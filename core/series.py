@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 import yt_dlp
 
 from core.config import AUDIO_DIR
+from core.guard import MODES, MemoryLimit, require_ram
 from core.library import synthesize
 from core.pipeline import Pipeline
 from core.resilience import current, gate, memory
@@ -52,6 +53,12 @@ def run_series(lines, whisper, token, settings, folder, combine, title, library,
         raise ValueError("請另外指定資料夾名稱。")
     if combine and not title.strip():
         raise ValueError("請填寫總筆記標題。")
+    if settings.budget and settings.budget.mode != MODES[2] and not settings.whisper_address:
+        try:
+            require_ram(memory(), settings.budget.ram)
+        except MemoryLimit as exc:
+            yield f"批次尚未開始，共 {len(sources)} 部尚未下載或轉錄。{exc}", ""
+            return
     log = []
     items = []
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -168,6 +175,11 @@ def _process(
                     log[-1] += "、已收藏"
             elif settings.summarize:
                 log[-1] += " · 無筆記，未納入彙整"
+        except MemoryLimit as exc:
+            log.append(f"{prefix} 本機 Whisper 停止 · {exc}")
+            log.append(f"已完成的紀錄保留，請從第 {i} 部重新開始。")
+            yield "\n".join(log), ""
+            return
         except Exception as exc:  # noqa: BLE001 - isolate failures between unrelated videos
             log.append(f"{prefix} {source} · 失敗 · {exc}")
         log.extend(f"  ⚠ {msg}" for msg in dict.fromkeys(warnings))

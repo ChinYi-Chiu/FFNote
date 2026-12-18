@@ -1,26 +1,56 @@
 """Read-only MiB measurements shared by the client and standalone server."""
 
+import ctypes
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 
-def snapshot():
-    ram = total = None
+class _MemoryStatus(ctypes.Structure):
+    # Windows MEMORYSTATUSEX uses two DWORDs followed by seven DWORDLONGs.
+    _fields_ = [
+        ("length", ctypes.c_uint32),
+        ("load", ctypes.c_uint32),
+        ("total_phys", ctypes.c_uint64),
+        ("avail_phys", ctypes.c_uint64),
+        ("remaining", ctypes.c_uint64 * 5),
+    ]
+
+
+def _windows_memory():
+    status = _MemoryStatus()
+    status.length = ctypes.sizeof(status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        raise OSError("GlobalMemoryStatusEx failed")
+    if not status.total_phys or status.avail_phys > status.total_phys:
+        raise ValueError("Invalid physical memory counters")
+    return status.avail_phys >> 20, status.total_phys >> 20
+
+
+def physical_memory():
+    """Available and total physical RAM in MiB. Never count swap or GPU memory."""
     try:
         import psutil
 
         vm = psutil.virtual_memory()
-        ram, total = vm.available >> 20, vm.total >> 20
-    except (ImportError, OSError, NotImplementedError):
-        try:
-            fields = {
-                line.split(":")[0]: int(line.split()[1]) // 1024
-                for line in Path("/proc/meminfo").read_text().splitlines()
-            }
-            ram, total = fields["MemAvailable"], fields["MemTotal"]
-        except (OSError, ValueError, KeyError, IndexError):
-            pass
+        return vm.available >> 20, vm.total >> 20
+    except (ImportError, OSError, NotImplementedError, AttributeError):
+        pass
+    try:
+        if sys.platform == "win32":
+            return _windows_memory()
+        fields = {
+            line.split(":")[0]: int(line.split()[1]) // 1024
+            for line in Path("/proc/meminfo").read_text().splitlines()
+        }
+        return fields["MemAvailable"], fields["MemTotal"]
+    except (OSError, ValueError, KeyError, IndexError, AttributeError):
+        return None, None
+
+
+def snapshot():
+    ram, total = physical_memory()
     gpus = []
     try:
         output = subprocess.check_output(

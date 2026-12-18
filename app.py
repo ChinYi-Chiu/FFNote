@@ -788,7 +788,14 @@ with FFBlocks(title="FFNote") as demo:
                     info="估算值，無法強制限制驅動程式配置。",
                 )
                 reserve = gr.Slider(0, 16384, value=1536, step=256, label="保留顯存（MiB）")
-                ram_floor = gr.Slider(512, 32768, value=1536, step=256, label="保留系統 RAM（MiB）")
+                ram_floor = gr.Slider(
+                    512,
+                    32768,
+                    value=1536,
+                    step=256,
+                    label="保留系統 RAM（MiB）",
+                    info="留給其他程式使用，數字越大，FFNote 可用的越少。預設 1536，載入本機 Whisper 前另需至少 512 MiB。",
+                )
                 shared = gr.Checkbox(
                     False,
                     label="遠端 Whisper 與 Ollama 共用同一台主機及 GPU",
@@ -798,7 +805,10 @@ with FFBlocks(title="FFNote") as demo:
                 probe = gr.Button("檢查可用資源")
                 resources_text = gr.Textbox(label="資源快照", interactive=False)
                 probe.click(
-                    inspect_resources, [whisper_address, token], resources_text, queue=False
+                    inspect_resources,
+                    [whisper_address, token, ram_floor, resource_mode],
+                    resources_text,
+                    queue=False,
                 )
                 thread_limit = gr.Slider(
                     0,

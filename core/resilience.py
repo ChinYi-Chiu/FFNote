@@ -16,11 +16,7 @@ from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
 from core.config import OUTPUT_DIR
-
-try:
-    import psutil
-except ImportError:  # Existing installations can still use measured throughput.
-    psutil = None
+from whisper_server.hardware import physical_memory
 
 current = ContextVar("series_control", default=None)
 _lock = threading.Lock()
@@ -28,12 +24,7 @@ _profiles = {}
 
 
 def memory():
-    if psutil:
-        try:
-            return psutil.virtual_memory().available // 1048576
-        except (OSError, NotImplementedError):
-            pass
-    return None
+    return physical_memory()[0]
 
 
 class Control:

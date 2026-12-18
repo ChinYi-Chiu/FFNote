@@ -46,13 +46,33 @@ def describe(info):
     devices = "、".join(
         f"GPU {g['index']} 可用 {g['free']} / {g['total']} MiB" for g in info["gpus"]
     )
-    return f"可用 RAM {ram if ram is not None else '未知'} MiB · " + (
-        devices or "未取得獨立顯存資訊"
-    )
+    total = info.get("total")
+    label = "無法讀取系統 RAM" if ram is None else f"可用 RAM {ram} MiB"
+    if total is not None:
+        label += f"（總計 {total} MiB）"
+    return label + " · " + (devices or "未取得獨立顯存資訊")
 
 
-def inspect(whisper, token):
-    result = "本機 · " + describe(snapshot())
+class MemoryLimit(ValueError):
+    """Local Whisper cannot start safely with this reservation."""
+
+
+def require_ram(available, reserve, extra=512):
+    if available is None:
+        raise MemoryLimit(
+            "無法讀取系統 RAM，請確認 FFNote 虛擬環境已安裝 psutil，重啟後再檢查資源。"
+        )
+    required = reserve + extra
+    if available < required:
+        raise MemoryLimit(
+            f"可用 RAM {available} MiB，保留 {reserve} MiB 加上預估需求 {extra} MiB，"
+            f"至少需要 {required} MiB，尚差 {required - available} MiB。請關閉其他程式或調整保留值。"
+        )
+
+
+def inspect(whisper, token, ram_floor=1536, mode=MODES[0]):
+    info = snapshot()
+    result = "本機 · " + describe(info)
     if whisper.strip():
         from core.remote_whisper import request
 
@@ -60,6 +80,11 @@ def inspect(whisper, token):
             result += "\nWhisper · " + describe(request(whisper, token, "/resources"))
         except (ValueError, KeyError, TypeError):
             result += "\n無法讀取遠端資源，請確認權限及 Whisper 服務版本。"
+    elif mode != MODES[2]:
+        try:
+            require_ram(info["ram"], int(ram_floor))
+        except MemoryLimit as exc:
+            result += "\n本機 Whisper · " + str(exc)
     return result
 
 
@@ -108,13 +133,11 @@ class Guard:
             time.sleep(5)
             info = snapshot()
             ram = info["ram"]
-        if ram is None or ram < b.ram + 512:
-            raise ValueError("可用 RAM 不足，已停止載入 Whisper。")
+        require_ram(ram, b.ram)
         self.before = info["gpus"]
         if cuda and b.gpu_room(info) >= need:
             return "cuda"
-        if ram < b.ram + need:
-            raise ValueError("Whisper 超出預算，請選較小模型或釋放記憶體。")
+        require_ram(ram, b.ram, need)
         if cuda:
             notify("可用顯存不足或無法確認，改用 CPU INT8")
         return "cpu"
@@ -122,8 +145,7 @@ class Guard:
     def check_whisper(self, device):
         info = snapshot()
         b = self.budget
-        if info["ram"] is None or info["ram"] < b.ram:
-            raise ValueError("載入 Whisper 後剩餘 RAM 不足，已停止並釋放模型。")
+        require_ram(info["ram"], b.ram, 0)
         if device == "cuda":
             delta = sum(
                 max(0, g["free"] - h["free"])
