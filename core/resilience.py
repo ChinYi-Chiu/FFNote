@@ -116,7 +116,7 @@ def checkpoints(kind, inputs):
 
     trace = _current.get()
     if not trace:
-        yield lambda index, fn: fn()
+        yield lambda index, fn=None: fn() if fn else None
         return
     root = trace.path.parent
     if root.name.startswith("session-"):
@@ -127,7 +127,7 @@ def checkpoints(kind, inputs):
     folder = root / ".pending" / kind / key
     folder.mkdir(parents=True, exist_ok=True)
 
-    def get(index, generate):
+    def get(index, generate=None):
         from core.timing import cached
 
         gate()
@@ -139,6 +139,8 @@ def checkpoints(kind, inputs):
                 return value
             except (ValueError, FileNotFoundError):
                 pass
+        if generate is None:
+            return None
         result = generate()
         tmp = path.with_suffix("." + uuid4().hex)
         tmp.write_text(json.dumps(result, ensure_ascii=False), encoding="utf8")

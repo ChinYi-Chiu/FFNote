@@ -80,7 +80,7 @@ def list_models(address=""):
     return names
 
 
-def chat(address, payload, timeout):
+def chat(address, payload, timeout, *, speculative=False):
     if urlsplit(normalize_endpoint(address)).hostname in (
         "localhost",
         "127.0.0.1",
@@ -108,6 +108,8 @@ def chat(address, payload, timeout):
                 plan = guard.plan(endpoint, model)
             except ValueError as exc:
                 raise requests.RequestException(str(exc)) from exc
+            if speculative and (not guard.group_notes or profile(key)[1]):
+                raise requests.RequestException("資源狀態改變，改為逐段處理。")
             payload = {
                 **payload,
                 "options": {**payload.get("options", {}), **plan},
@@ -154,7 +156,7 @@ def chat(address, payload, timeout):
             ):
                 raise
             profile(key, failed=True)
-            if attempt == 5:
+            if speculative or attempt == 5:
                 raise
         finally:
 

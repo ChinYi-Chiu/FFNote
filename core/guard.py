@@ -75,6 +75,8 @@ class Guard:
         self.owned = False
         self.sampled = False
         self.blocked = None
+        self.group_notes = False
+        self.group_failed = False
 
     def read(self, endpoint):
         host = urlsplit(endpoint).hostname
@@ -213,6 +215,18 @@ class Guard:
             self.profile["num_ctx"] = self.ctx
             self.profile["num_batch"] = 64 if b.background else 128 if small else 256
             notify(f"資源評估 · {describe(info)} · Context {self.ctx}")
+
+        # Only combine notes within a context already allocated on the GPU.
+        self.group_notes = (
+            not cpu
+            and not b.background
+            and self.ctx == 8192
+            and used > 0
+            and loaded.get("size_vram") == loaded.get("size")
+            and room - used >= 1024
+            and ram >= b.ram + 512
+            and loaded.get("context_length", 0) == 8192
+        )
 
 
 @contextmanager

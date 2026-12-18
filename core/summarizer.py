@@ -3,10 +3,11 @@ import json
 import re
 from typing import Any
 
-from requests import HTTPError
+from requests import HTTPError, RequestException
 
-from core.ollama import chat
-from core.resilience import checkpoints
+from core.guard import active
+from core.ollama import chat, normalize_endpoint
+from core.resilience import checkpoints, gate
 from core.synthesis import compose
 from core.timing import report, step
 
@@ -63,18 +64,33 @@ NOTE_SCHEMA = {
 _ESCAPE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
 
 
-def parse_note(content):
+def _unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("分段筆記編號重複")
+    return result
+
+
+def _decode(content, reject_duplicates=False):
     if not isinstance(content, str):
         raise TypeError("模型沒有回傳筆記文字")
     text = clean_json_string(content)
     try:
-        data = json.loads(text)
+        data = json.loads(text, object_pairs_hook=_unique if reject_duplicates else None)
     except json.JSONDecodeError:
         repaired = _ESCAPE.sub(lambda m: "\\\\" if m[0] == "\\" else m[0], text)
         if repaired == text:
             raise
-        data = json.loads(repaired)
+        data = json.loads(repaired, object_pairs_hook=_unique if reject_duplicates else None)
 
+    return data
+
+
+def parse_note(content):
+    return _validate(_decode(content))
+
+
+def _validate(data):
     if not isinstance(data, dict) or not data.get("summary_points"):
         raise ValueError("分段筆記缺少重點")
     for key in ("summary_points", "keywords"):
@@ -173,29 +189,129 @@ def summarize_chunks(
         return _summarize(corrected_chunks, topic, model_name, prompt, strict, address, resume)
 
 
+def _group_payload(chunks, start, topic, model, prompt):
+    system = (
+        "逐段獨立整理技術筆記，依照輸入的每個編號分別輸出 JSON。禁止合併、跨段引用或省略編號。"
+        "每段各列 2～4 個具體重點 summary_points 和關鍵詞 keywords，保留數字、步驟和例子。"
+        "使用者需求：" + prompt
+    )
+    entries = {}
+    for index, chunk in enumerate(chunks, start):
+        entries[str(index)] = chunk.get("corrected_text", chunk.get("text", ""))
+        content = json.dumps(entries, ensure_ascii=False)
+        # UTF-8 bytes conservatively bound input. Leave room for output and chat template.
+        if len((system + topic + content).encode()) > 4300:
+            del entries[str(index)]
+            break
+    if len(entries) < 2:
+        return None
+    schema = {
+        "type": "object",
+        "properties": {k: NOTE_SCHEMA for k in entries},
+        "required": list(entries),
+        "additionalProperties": False,
+    }
+    return {
+        "model": model,
+        "stream": False,
+        "think": False,
+        "format": schema,
+        "options": {
+            "temperature": 0.2,
+            "num_ctx": 8192,
+            "num_predict": min(3328, len(entries) * 1408),
+        },
+        "messages": [
+            {"role": "system", "content": system},
+            {
+                "role": "user",
+                "content": f"主題 {topic}\n" + json.dumps(entries, ensure_ascii=False),
+            },
+        ],
+    }
+
+
+def _request_group(address, payload):
+    data = chat(address, payload, 300, speculative=True).json()
+    if data.get("done_reason") == "length":
+        return {}
+    rows = _decode(data["message"]["content"], reject_duplicates=True)
+    expected = payload["format"]["required"]
+    if not isinstance(rows, dict) or not rows.keys() <= set(expected):
+        return {}
+    valid = {}
+    for key, row in rows.items():
+        try:
+            note = _validate(row)
+            points = note["summary_points"]
+            if len({p.strip() for p in points if p.strip()}) >= 2 and "keywords" in note:
+                valid[int(key)] = note
+        except ValueError:
+            continue
+    return valid
+
+
+def _can_group(address, model):
+    guard = active.get()
+    if not guard or guard.group_failed or guard.budget.background:
+        return False
+    endpoint = normalize_endpoint(address)
+    guard.plan(endpoint, model)
+    return guard.group_notes
+
+
+def _generate_notes(chunks, topic, model, prompt, strict, address, resume):
+    # Load checkpoints first so no completed chunk is sent to the model again.
+    notes = [resume(i) for i in range(len(chunks))]
+    for i, chunk in enumerate(chunks):
+        if notes[i] is not None:
+            continue
+        gate()
+        label = f"分段筆記 {i + 1}/{len(chunks)}"
+        report(0.75 + 0.07 * i / len(chunks), label)
+        if strict and i + 1 < len(chunks) and notes[i + 1] is None and _can_group(address, model):
+            end = i + 2
+            if end < len(chunks) and notes[end] is None:
+                end += 1
+            payload = _group_payload(chunks[i:end], i, topic, model, prompt)
+            if payload:
+                count = len(payload["format"]["required"])
+                with step(f"分段筆記 {i + 1}–{i + count}/{len(chunks)}"):
+                    try:
+                        results = _request_group(address, payload)
+                    except (RequestException, ValueError, TypeError, KeyError, AttributeError):
+                        results = {}
+                    if len(results) != count:
+                        active.get().group_failed = True
+                    for index, result in results.items():
+                        source = chunks[index]
+                        note = {k: source.get(k) for k in ("chunk_id", "start", "end")}
+                        note.update(
+                            summary_points=result["summary_points"], keywords=result["keywords"]
+                        )
+                        notes[index] = resume(index, lambda note=note: note)
+        if notes[i] is None:
+            with step(label):
+                notes[i] = resume(
+                    i,
+                    lambda chunk=chunk: summarize_single_chunk(
+                        chunk,
+                        topic=topic,
+                        model_name=model,
+                        prompt=prompt,
+                        strict=strict,
+                        address=address,
+                    ),
+                )
+    return notes
+
+
 def _summarize(corrected_chunks, topic, model_name, prompt, strict, address, resume):
-    chunk_notes = []
+    chunk_notes = _generate_notes(
+        corrected_chunks, topic, model_name, prompt, strict, address, resume
+    )
     all_points_text = []
-
-    for i, chunk in enumerate(corrected_chunks):
-        report(
-            0.75 + 0.07 * i / len(corrected_chunks),
-            f"分段筆記 {i + 1}/{len(corrected_chunks)}",
-        )
-        with step(f"分段筆記 {i + 1}/{len(corrected_chunks)}"):
-            note = resume(
-                i,
-                lambda chunk=chunk: summarize_single_chunk(
-                    chunk,
-                    topic=topic,
-                    model_name=model_name,
-                    prompt=prompt,
-                    strict=strict,
-                    address=address,
-                ),
-            )
-        chunk_notes.append(note)
-
+    for note in chunk_notes:
         points_str = "\n".join([f"- {p}" for p in note["summary_points"]])
         all_points_text.append(
             f"### [Chunk {note['chunk_id']:03d}] ({note['start']:.1f}s - {note['end']:.1f}s)\n{points_str}"
