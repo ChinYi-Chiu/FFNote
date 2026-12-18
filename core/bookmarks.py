@@ -1,6 +1,7 @@
 """Same-origin companion page for the local FFNote application."""
 
 import secrets
+from html import escape
 from pathlib import Path
 from threading import Lock
 
@@ -8,16 +9,66 @@ import requests
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 from markdown_it import MarkdownIt
+from starlette.routing import Mount
+from starlette.staticfiles import StaticFiles
 
 from core.library import ROOT, synthesize
 from core.notes_export import render_pdf
 from core.ollama import list_models
 from core.runs import note_runs
 
+_DELIMITERS = {"$$": "$$", r"\[": r"\]", r"\(": r"\)", "$": "$"}
+
+
+def math_rule(state, silent):
+    """Consume TeX before Markdown can strip backslashes or parse emphasis."""
+    text, pos = state.src, state.pos
+    opening = text[pos : pos + 2]
+    if opening not in _DELIMITERS:
+        opening = text[pos]
+    if opening not in _DELIMITERS:
+        return False
+    start = pos + len(opening)
+    if opening == "$" and (start >= state.posMax or text[start].isspace()):
+        return False
+    closing = _DELIMITERS[opening]
+    end = start
+    while True:
+        end = text.find(closing, end, state.posMax)
+        if end < 0:
+            return False
+        before = end
+        while before > start and text[before - 1] == "\\":
+            before -= 1
+        if (end - before) % 2 == 0:
+            break
+        end += 1
+    content = text[start:end]
+    after = end + len(closing)
+    if not content.strip() or (
+        opening == "$"
+        and (content[-1].isspace() or "\n" in content or text[after : after + 1].isdigit())
+    ):
+        return False
+    if not silent:
+        token = state.push("math", "", 0)
+        token.content = content
+        token.markup = opening
+    state.pos = after
+    return True
+
+
+def render_math(tokens, idx, options, env):
+    token = tokens[idx]
+    mode = "block" if token.markup in ("$$", r"\[") else "inline"
+    return f'<span data-tex="{mode}">{escape(token.content)}</span>'
+
 
 def reader(body):
     md = MarkdownIt("commonmark", {"html": False}).enable("table")
     md.disable("image")
+    md.inline.ruler.before("escape", "math", math_rule)
+    md.renderer.rules["math"] = render_math
     return md.render(body)
 
 
@@ -36,7 +87,7 @@ def routes(library, prompts):
                 "Referrer-Policy": "no-referrer",
                 "Content-Security-Policy": "default-src 'none'; script-src 'nonce-"
                 + token
-                + "'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+                + "'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
             },
         )
 
@@ -129,4 +180,5 @@ def routes(library, prompts):
         except (ValueError, KeyError, TypeError, IndexError, requests.RequestException) as exc:
             raise HTTPException(400, str(exc)) from exc
 
-    return router.routes
+    assets = Path(__file__).parent / "vendor" / "katex"
+    return [*router.routes, Mount("/bookmarks/katex", app=StaticFiles(directory=assets))]

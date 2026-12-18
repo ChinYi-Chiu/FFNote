@@ -112,4 +112,50 @@ class BookmarkPageTest(unittest.TestCase):
             saved = client.post(create, json={"run": key, "folder": "收藏"}).json()["id"]
             manual = client.post(create, json={"title": "自訂", "body": "## 內容"}).json()["id"]
             run.unlink()
-            self.assertEqual(self.lib.read([saved, manual]), [("課程", "筆記"), ("自訂", "## 內容")])
+            self.assertEqual(
+                self.lib.read([saved, manual]), [("課程", "筆記"), ("自訂", "## 內容")]
+            )
+
+    def test_local_math_assets_and_markdown(self):
+        body = r"""## 筆記
+
+**公式** $x_1 + y_2$ 和 \(\sqrt{2}\)
+
+$$
+\begin{matrix}a & b \\ c & d\end{matrix}
+$$
+
+\[\frac{1}{2}\]
+
+| 變數 |
+| --- |
+| $a_i$ |
+
+程式 __範例__ `$x$` 和 \$50，價格 $10 或 $20。
+
+```tex
+\[example\]
+```
+"""
+        key = self.lib.save(None, "數學", body)
+        with TestClient(FastAPI(routes=routes(self.lib, {}))) as client:
+            page = client.get("/bookmarks").text
+            client.headers["X-FFNote"] = re.search(r'<script nonce="([^"]+)"', page)[1]
+            for asset in ("katex.min.js", "katex.min.css", "fonts/KaTeX_Main-Regular.woff2"):
+                self.assertEqual(client.get("/bookmarks/katex/" + asset).status_code, 200)
+            html = client.post("/bookmarks/read", json={"keys": [key]}).json()["html"]
+            self.assertIn("<strong>公式</strong>", html)
+            self.assertIn("<table>", html)
+            self.assertIn("<code>$x$</code>", html)
+            self.assertIn(r"\[example\]", html)
+            self.assertIn(r"a &amp; b \\ c &amp; d", html)
+            self.assertEqual(html.count('data-tex="inline"'), 3)
+            self.assertEqual(html.count('data-tex="block"'), 2)
+            self.assertEqual(client.post("/bookmarks/md", json={"keys": [key]}).text, body)
+
+    def test_math_escapes_html(self):
+        from core.bookmarks import reader
+
+        html = reader("$<script>alert(1)</script>$")
+        self.assertNotIn("<script>", html)
+        self.assertIn("&lt;script&gt;", html)

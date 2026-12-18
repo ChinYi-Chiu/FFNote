@@ -4,7 +4,17 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>我的書籤 · FFNote</title>
+    <link rel="stylesheet" href="/bookmarks/katex/katex.min.css" />
+    <script nonce="__TOKEN__" src="/bookmarks/katex/katex.min.js"></script>
     <style>
+      article [data-tex="block"] {
+        display: block;
+        overflow-x: auto;
+        overflow-wrap: normal;
+      }
+      article [data-tex] { font-size: 0.95em; }
+      article .katex-display { width: max-content; min-width: 100%; }
+
       * {
         box-sizing: border-box;
       }
@@ -815,11 +825,30 @@
         if (!id) return;
         const data = await api("read", { keys: [id] });
         if (seq === readId) {
-          $("body").innerHTML = data.html;
-          $("scroll").scrollTop = 0;
-          for (const a of $("body").querySelectorAll("a")) {
-            a.target = "_blank";
-            a.rel = "noopener noreferrer";
+          showNote(data.html);
+        }
+      }
+      function showNote(html) {
+        const body = $("body");
+        body.innerHTML = html;
+        $("scroll").scrollTop = 0;
+        for (const a of body.querySelectorAll("a")) {
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+        }
+        if (!window.katex) return;
+        for (const node of body.querySelectorAll("[data-tex]")) {
+          const tex = node.textContent;
+          try {
+            katex.render(tex, node, {
+              displayMode: node.dataset.tex === "block",
+              trust: false,
+              maxSize: 20,
+              maxExpand: 500,
+            });
+          } catch {
+            node.textContent = tex;
+            node.title = "無法排版此公式，顯示原始內容";
           }
         }
       }
@@ -941,8 +970,7 @@
           current = null;
           draft = { title: r.name, body: data.body };
           render();
-          $("body").innerHTML = data.html;
-          $("scroll").scrollTop = 0;
+          showNote(data.html);
         } finally {
           busy = false;
           controls();
