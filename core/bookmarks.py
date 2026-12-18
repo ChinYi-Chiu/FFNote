@@ -13,7 +13,7 @@ from starlette.routing import Mount
 from starlette.staticfiles import StaticFiles
 
 from core.backup import export_library, import_library, validate
-from core.library import ROOT, synthesize
+from core.library import ROOT, suggest_order, synthesize
 from core.notes_export import render_pdf
 from core.ollama import list_models
 from core.runs import note_runs
@@ -157,9 +157,8 @@ def routes(library, prompts):
                     render_pdf(body) if action == "pdf" else body.encode(),
                     media_type="application/pdf" if action == "pdf" else "text/markdown",
                 )
-            elif action == "merge":
-                items = library.read(keys)
-                if len(items) < 2:
+            elif action in ("merge", "analyze"):
+                if len(set(keys)) < 2:
                     raise ValueError("請至少選兩份筆記。")
                 prefs = data["preferences"]
                 address = prefs.get("address", "")
@@ -172,6 +171,20 @@ def routes(library, prompts):
                     else prompts.get(prefs.get("preset_prompt"), "")
                 )
                 with merge_lock:
+                    if action == "analyze":
+                        titles = {n["id"]: n["title"] for n in library.catalog()["notes"]}
+                        if len(keys) != len(set(keys)) or any(k not in titles for k in keys):
+                            raise ValueError("筆記清單已變動，請重新整理。")
+                        return suggest_order(
+                            [titles[k] for k in keys],
+                            address,
+                            model,
+                            library.path.parent,
+                            prefs.get("thread_limit", 0),
+                            prefs.get("cpu_only", False),
+                        )
+                    items = library.read(keys)
+                    prompt = "按資料編號順序整理，保留前後概念的連貫性和先備知識。\n" + prompt
                     body = synthesize(
                         items,
                         title,

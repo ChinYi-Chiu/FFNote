@@ -216,7 +216,7 @@
         background: var(--pale);
         color: var(--green);
       }
-      .entry.drop {
+      .entry.drop, .orderItem.drop {
         box-shadow: inset 0 0 0 2px var(--green);
         background: var(--pale);
       }
@@ -383,6 +383,15 @@
         width: min(430px, 94vw);
         padding: 22px;
       }
+      #sort { width: 100%; margin-bottom: 8px; }
+      #orderDialog { width: min(620px, 96vw); max-height: 94dvh; overflow: auto; }
+      #orderDialog .row { flex-wrap: wrap; }
+      #orderList { max-height: 36dvh; overflow: auto; }
+      .orderItem { display: flex; align-items: center; gap: 8px; padding: 8px 2px;
+        border-bottom: 1px solid var(--line); cursor: grab; overflow-wrap: anywhere; }
+      .orderItem span { min-width: 44px; }
+      .orderItem small { display: block; }
+      #orderDialog p { font-size: 14px; max-height: 14dvh; }
       #newNote { width: min(540px, 94vw); }
       #newNote textarea { resize: vertical; min-height: 110px; max-height: 35dvh; }
       #noteError { color: var(--red); }
@@ -508,6 +517,8 @@
               <path d="m15 15 6 6" /></svg
             ><input type="search" id="query" placeholder="搜尋筆記標題或資料夾" aria-label="搜尋筆記" />
           </div>
+          <select id="sort" aria-label="筆記排序"><option value="new">最新加入</option><option value="old">最早加入</option>
+          <option value="asc">名稱升冪（自然排序）</option><option value="desc">名稱降冪（自然排序）</option></select>
           <div class="row">
             <input type="checkbox" id="check" aria-label="全選目前清單" /><small
               id="count"
@@ -562,6 +573,19 @@
           <button class="primary" id="submitNote">加入書籤</button>
         </div>
       </form>
+    </dialog>
+    <dialog id="orderDialog" aria-labelledby="orderHeading">
+      <h2 id="orderHeading"></h2>
+      <label>總筆記名稱<input id="orderTitle" maxlength="200" /></label>
+      <label>排序方式（可拖曳或按箭頭微調）<select id="orderSort"><option value="new">最新加入</option><option value="old">最早加入</option>
+          <option value="asc">名稱升冪（自然排序）</option><option value="desc">名稱降冪（自然排序）</option>
+        <option value="picked">依勾選順序</option><option disabled value="custom">自訂順序</option></select></label>
+      <div id="orderList"></div>
+      <p id="orderInfo"></p>
+      <p id="reason" role="status"></p>
+      <div class="row"><button id="orderCancel">取消</button>
+        <button id="analyze">自動分析</button>
+        <button class="primary" id="orderOk">開始彙整</button></div>
     </dialog>
     <dialog id="dialog">
       <form id="form">
@@ -769,12 +793,130 @@
           $(f ? "folders" : "all").append(row);
         }
       }
+      const collator = new Intl.Collator("zh-Hant", { numeric: true, sensitivity: "base" });
+      function titleKey(title) {
+        // Convert Chinese lesson numbers, including 第十二課 and 單元二十一.
+        return title.normalize("NFKC").replace(/[〇零一二三四五六七八九十百千]+/g, (text) => {
+          const digits = "零一二三四五六七八九";
+          const units = { 十: 10, 百: 100, 千: 1000 };
+          let total = 0, number = 0;
+          for (const c of text) {
+            if (units[c]) {
+              total += (number || 1) * units[c];
+              number = 0;
+            } else number = number * 10 + Math.max(0, digits.indexOf(c));
+          }
+          return String(total + number);
+        });
+      }
+      function sortedNotes(rows, mode) {
+        if (mode === "old") return rows.reverse();
+        if (mode === "asc" || mode === "desc") {
+          const sign = mode === "asc" ? 1 : -1;
+          return rows.sort((a, b) => sign * collator.compare(titleKey(a.title), titleKey(b.title)));
+        }
+        return rows;
+      }
+      $("sort").onchange = () => list();
+      function confirmOrder(preferences) {
+        const dialog = $("orderDialog"), box = $("orderList");
+        const original = db.notes.filter(n => selected.has(n.id));
+        const initial = $("sort").value === "new" ? "picked" : $("sort").value;
+        let rows = initial === "picked" ? [...selected].map(note) : sortedNotes(original.slice(), initial);
+        let closed = false, draggingIndex = null;
+        $("orderTitle").value = "主題總筆記";
+        $("orderHeading").textContent = "確認彙整順序（" + rows.length + " 份）";
+        $("orderSort").value = initial;
+        $("orderInfo").textContent = "自動分析只傳送標題。按「開始彙整」才送出筆記內容。\n" +
+          (preferences.address || "本機 Ollama") + " · " + (preferences.model || "主頁所選模型");
+        $("reason").textContent = "";
+        function lock(value) {
+          for (const id of ["analyze", "orderSort", "orderOk"]) $(id).disabled = value;
+          box.inert = value;
+        }
+        function moveRow(from, to) {
+          if (from === null || from === to) return;
+          rows.splice(to, 0, rows.splice(from, 1)[0]);
+          $("orderSort").value = "custom";
+          $("reason").textContent = "";
+          draw();
+          box.children[to].scrollIntoView({ block: "nearest" });
+        }
+        function draw() {
+          box.replaceChildren();
+          rows.forEach((n, i) => {
+            const row = el("div", "orderItem");
+            row.draggable = true;
+            row.ondragstart = e => {
+              draggingIndex = i;
+              e.dataTransfer.setData("text/plain", String(i));
+            };
+            row.ondragend = () => { draggingIndex = null; };
+            row.ondragover = e => { e.preventDefault(); row.classList.add("drop"); };
+            row.ondragleave = () => row.classList.remove("drop");
+            row.ondrop = e => { e.preventDefault(); moveRow(draggingIndex, i); draggingIndex = null; };
+            const label = el("div", "grow", n.title);
+            label.append(el("small", "", n.folder));
+            row.append(el("span", "", "☰ " + (i+1)), label);
+            for (const delta of [-1, 1]) {
+              const b = el("button", "flat", delta < 0 ? "↑" : "↓");
+              b.type = "button";
+              b.title = (delta < 0 ? "上移 " : "下移 ") + n.title;
+              b.disabled = !rows[i + delta];
+              b.onclick = () => moveRow(i, i + delta);
+              row.append(b);
+            }
+            box.append(row);
+          });
+        }
+        $("orderSort").onchange = e => {
+          rows = e.target.value === "picked" ? [...selected].map(note)
+            : sortedNotes(original.slice(), e.target.value);
+          $("reason").textContent = "";
+          draw();
+        };
+        $("analyze").onclick = async () => {
+          lock(true);
+          $("reason").textContent = "正在分析課程標題…";
+          try {
+            const data = await api("analyze", { keys: rows.map(n => n.id), preferences });
+            if (closed) return;
+            rows = data.order.map(i => rows[i-1]);
+            $("orderSort").value = "custom";
+            $("reason").textContent = "排序理由　" + data.reason;
+            draw();
+            box.scrollTop = 0;
+          } catch (e) {
+            if (!closed) $("reason").textContent = e.message;
+          } finally {
+            if (!closed) lock(false);
+          }
+        };
+        lock(false);
+        draw();
+        dialog.showModal();
+        box.scrollTop = 0;
+        return new Promise(resolve => {
+          function finish(result) {
+            closed = true;
+            dialog.close();
+            resolve(result);
+          }
+          dialog.oncancel = e => { e.preventDefault(); finish(null); };
+          $("orderCancel").onclick = () => finish(null);
+          $("orderOk").onclick = () => {
+            const name = $("orderTitle").value.trim();
+            if (!name) return $("orderTitle").focus();
+            finish({ name, keys: rows.map(n => n.id) });
+          };
+        });
+      }
       function visible() {
         const q = $("query").value.trim().toLocaleLowerCase();
-        return db.notes.filter(
+        return sortedNotes(db.notes.filter(
           (n) =>
             (!folder || n.folder === folder) && (n.title + " " + n.folder).toLocaleLowerCase().includes(q),
-        );
+        ), $("sort").value);
       }
       function controls() {
         const rows = visible(),
@@ -982,18 +1124,9 @@
       $("merge").onclick = async () => {
         if (draft && !confirm("要捨棄尚未收藏的總筆記嗎？")) return;
         const preferences = JSON.parse(localStorage.getItem("ffnote.preferences.v1") || "{}");
-        const keys = [...selected];
-        const r = await ask("彙整 " + keys.length + " 份筆記", {
-          name: "主題總筆記",
-          message:
-            "將筆記送至 " +
-            (preferences.address || "本機 Ollama") +
-            "，使用 " +
-            (preferences.model || "主頁所選模型") +
-            " 及主頁提示詞。",
-          ok: "開始彙整",
-        });
+        const r = await confirmOrder(preferences);
         if (!r) return;
+        const keys = r.keys;
         busy = true;
         controls();
         $("status").textContent = "正在整理筆記…";
@@ -1140,7 +1273,7 @@
         }
       };
       window.onfocus = () => {
-        if (db && !$("dialog").open && !editor.open && !dragging) refresh();
+        if (db && !$("dialog").open && !$("orderDialog").open && !editor.open && !dragging) refresh();
       };
       refresh();
     </script>

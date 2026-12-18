@@ -4,6 +4,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -75,6 +76,35 @@ class BookmarkPageTest(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             note_runs(self.root, ["../data.json"])
+
+    @patch("core.bookmarks.list_models", return_value=["demo"])
+    @patch("core.library.chat")
+    def test_analyze_titles_only(self, chat, models):
+        keys = [self.lib.save("", name, "私密內文") for name in ["單元2", "單元1"]]
+        with TestClient(FastAPI(routes=routes(self.lib, {}))) as client:
+            page = client.get("/bookmarks").text
+            client.headers["X-FFNote"] = re.search(r'<script nonce="([^"]+)"', page)[1]
+            data = {"keys": keys, "preferences": {"model": "demo"}}
+
+            def analyze(order, reason):
+                text = json.dumps({"order": order, "reason": reason})
+                chat.return_value.json.return_value = {"message": {"content": text}}
+                return client.post("/bookmarks/analyze", json=data)
+
+            with patch.object(self.lib, "read", side_effect=AssertionError):
+                self.assertEqual(
+                    analyze([2, 1], "依單元").json(), {"order": [2, 1], "reason": "依單元"}
+                )
+                messages = chat.call_args.args[1]["messages"]
+                self.assertEqual(json.loads(messages[-1]["content"]), [[1, "單元2"], [2, "單元1"]])
+                self.assertNotIn("私密內文", str(messages))
+                for order in [[1, 1], [1], [1, 3], [True, 2]]:
+                    self.assertEqual(analyze(order, "依單元").status_code, 400)
+                self.assertEqual(analyze([1, 2], "").status_code, 400)
+            data["keys"].reverse()
+            with patch("core.bookmarks.synthesize", return_value="總筆記") as merge:
+                self.assertEqual(client.post("/bookmarks/merge", json=data).status_code, 200)
+                self.assertEqual([n for n, _ in merge.call_args.args[0]], ["單元1", "單元2"])
 
     def test_companion_page(self):
         key = self.lib.save(None, "原稿", "## 重點\n\n<script>alert(1)</script>")
