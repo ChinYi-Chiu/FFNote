@@ -7,8 +7,8 @@ async (stage, whisper, whisperHost, model, ollamaHost, script, correct, summariz
   const transcribe = ["auto", "whisper", "full"].includes(step);
   const correcting = (transcribe && correct || ["correct", "correct_only"].includes(step))
     && !["英文", "日文"].includes(script);
-  const writing = step === "summary" || (summarize && !["translation", "correct_only"].includes(step));
-  const translating = step === "translation" || (translate && !["summary", "correct_only"].includes(step));
+  const writing = ["summary", "integrate"].includes(step) || (summarize && !["translation", "correct_only"].includes(step));
+  const translating = step === "translation" || (translate && !["summary", "integrate", "correct_only"].includes(step));
   const actions = [];
   if (transcribe && detect) actions.push("講者辨識");
   if (correcting) actions.push("校正");

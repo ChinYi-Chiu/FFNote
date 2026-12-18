@@ -153,6 +153,9 @@ def make_settings(
     if stage == "correct_only":
         translate = False
         summarize = False
+    if stage in ("summary", "integrate"):
+        translate = False
+        summarize = True
     if stage == "translation":
         translate = True
     if translate and not (target or "").strip():
@@ -832,7 +835,7 @@ with FFBlocks(title="FFNote") as demo:
                 [(label, key) for key, label in STAGES.items()],
                 value="auto",
                 label="執行起點",
-                info="從校正或後續步驟開始時使用畫面上的稿件，忽略影片欄位。指定單一步驟時會強制執行該步驟。",
+                info="從校正或後續步驟開始時使用畫面上的稿件，忽略影片欄位。只重做整合筆記會保留現有分段，只更新全片摘要。",
             )
             submit = gr.Button("依選定起點執行", variant="primary")
             gr.Markdown("進度條表示流程位置。實際處理量與已用時間請看進度文字。")

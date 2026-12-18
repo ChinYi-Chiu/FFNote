@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -19,12 +20,13 @@ from core.corrector import (
     validate_correction,
 )
 from core.guard import Budget, context_size, manage
+from core.notes_export import select_notes
 from core.ollama import chat
 from core.remote_whisper import remote_transcribe
 from core.resources import limits
 from core.runs import record
 from core.speakers import classify, split_label
-from core.summarizer import IncompleteSummary, summarize_chunks
+from core.summarizer import IncompleteSummary, integrate_notes, summarize_chunks
 from core.timing import cached, execution, step
 from core.transcriber import convert_to_wav, download_youtube_audio, run_transcription
 from core.transcript import Track
@@ -38,7 +40,8 @@ STAGES = {
     "correct_only": "只重新校正原稿",
     "correct": "從原稿重新校正（跳過下載及 Whisper）",
     "downstream": "重做筆記與翻譯（沿用校正稿或原稿）",
-    "summary": "只重做筆記",
+    "summary": "重做整個筆記",
+    "integrate": "只重做整合筆記",
     "translation": "只重做翻譯",
 }
 
@@ -400,6 +403,7 @@ class Pipeline:
             "correct_only",
             "downstream",
             "summary",
+            "integrate",
             "translation",
         )
         if stage == "correct_only" and SCRIPTS[settings.script]:
@@ -480,6 +484,36 @@ class Pipeline:
     def _downstream(self, progress, warn, online, stage):
         settings = self.settings
         source = self.active.get("corrected", self.active["raw"])
+        if stage == "integrate":
+            try:
+                details = select_notes(self.summary, "只輸出分段筆記")
+            except ValueError as exc:
+                raise ValueError("請先載入有分段筆記的 Run，或選「重做整個筆記」。") from exc
+            body = details.partition("\n")[2].strip()
+            if not body:
+                raise ValueError("分段筆記是空的，請先選「重做整個筆記」。")
+            parts = re.split(r"(?m)(?=^#### ⏱️ )", body)
+            progress(0.8, desc="沿用分段筆記，重新整合")
+            try:
+                with step("重新整合筆記"):
+                    result = integrate_notes(
+                        [p.strip() for p in parts if p.strip()],
+                        settings.topic,
+                        settings.model,
+                        settings.prompt,
+                        settings.address,
+                    )
+            except (
+                requests.RequestException,
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+            ) as exc:
+                raise ValueError(f"整合失敗，已保留原筆記：{exc}") from exc
+            self.summary = f"# 📝 全片摘要\n\n{result}\n\n---\n{details}"
+            record(self)
+            return
         if stage != "summary":
             self.active.pop("translated", None)
         if stage != "translation":

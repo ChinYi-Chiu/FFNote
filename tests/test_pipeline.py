@@ -46,13 +46,45 @@ class PipelineTest(unittest.TestCase):
     def run_pipeline(self, **kwargs):
         self.p.run(self.url, "small", replace(self.options, **kwargs), Mock(), self.warn)
 
+    def test_integrate_only(self):
+        self.run_pipeline()
+        details = "# 🧩 分段詳細筆記\n\n#### ⏱️ [0.0s - 1.0s] Chunk 1\n- 早餐\n\n#### ⏱️ [1.0s - 2.0s] Chunk 2\n- 午餐"
+        self.p.summary = "舊摘要\n\n---\n" + details
+        tracks = self.p.active.copy()
+        compose = self.mock("core.summarizer.compose", ("新摘要", []))
+        settings = replace(self.options, model="two", prompt="列出餐點", summarize=False)
+        self.p.run("", "small", settings, Mock(), self.warn, "integrate")
+        parts, system, _, _, model, *_ = compose.call_args.args
+        self.assertEqual(len(parts), 2)
+        self.assertNotIn("舊摘要", str(parts))
+        self.assertIn("列出餐點", system)
+        self.assertEqual(model, "two")
+        self.assertEqual(self.p.summary, "# 📝 全片摘要\n\n新摘要\n\n---\n" + details)
+        self.assertEqual(tracks, self.p.active)
+        self.summary.assert_called_once()
+        self.whisper.assert_called_once()
+        previous = self.p.summary
+        compose.side_effect = ValueError("整合失敗")
+        with self.assertRaisesRegex(ValueError, "整合失敗"):
+            self.p.run("", "small", settings, Mock(), self.warn, "integrate")
+        self.assertEqual(previous, self.p.summary)
+
+    def test_integrate_requires_saved_sections(self):
+        self.run_pipeline()
+        with self.assertRaisesRegex(ValueError, "重做整個筆記"):
+            self.p.run("", "small", self.options, Mock(), self.warn, "integrate")
+        self.assertEqual(self.p.summary, "notes")
+        self.p.run("", "small", self.options, Mock(), self.warn, "summary")
+        self.assertEqual(self.summary.call_count, 2)
+
     def test_languages_and_timing(self):
         self.segments[0]["text"] = "国の科学と身体"
         for script in ["日文", "英文", "繁體中文", "簡體中文", "日文"]:
             self.run_pipeline(script=script)
         self.assertIn("国の科学と身体", self.p.text("raw"))
         self.assertEqual(
-            [call.kwargs["language"] for call in self.whisper.call_args_list], ["ja", "en", None]
+            [call.kwargs["language"] for call in self.whisper.call_args_list],
+            ["ja", "en", None],
         )
         self.download.assert_called_once()
         log = self.p.timing.read_text(encoding="utf8")
@@ -75,7 +107,8 @@ class PipelineTest(unittest.TestCase):
             self.run_pipeline()
         rows = [json.loads(line) for line in self.p.timing.read_text(encoding="utf8").splitlines()]
         self.assertEqual(
-            [row["step"] for row in rows if row["status"] == "失敗"], ["Whisper 轉錄", "總計"]
+            [row["step"] for row in rows if row["status"] == "失敗"],
+            ["Whisper 轉錄", "總計"],
         )
 
     def test_tracks_and_srt(self):
@@ -93,7 +126,8 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(srt.count("-->"), 3)
             self.assertIn("00:00:00,704 --> 00:00:03,201", srt)
             self.assertNotIn(
-                "新內容", track.temp.with_name(name + ".original.json").read_text(encoding="utf8")
+                "新內容",
+                track.temp.with_name(name + ".original.json").read_text(encoding="utf8"),
             )
             self.assertEqual(
                 [
@@ -232,7 +266,14 @@ class ClientTest(unittest.TestCase):
                 "摘要",
             )
         ]
-        cue = {"id": 1, "chunk_id": 1, "text": "向目", "start": 0, "end": 1, "duration": 1}
+        cue = {
+            "id": 1,
+            "chunk_id": 1,
+            "text": "向目",
+            "start": 0,
+            "end": 1,
+            "duration": 1,
+        }
         self.assertEqual(correct_chunk(cue)["corrected_text"], "項目")
         self.assertEqual(translate("項目", "model", "英文"), "Item")
         self.assertIn("摘要", notes([cue], Settings(model="model", prompt="教學重點")))

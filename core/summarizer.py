@@ -317,18 +317,22 @@ def _summarize(corrected_chunks, topic, model_name, prompt, strict, address, res
             f"### [Chunk {note['chunk_id']:03d}] ({note['start']:.1f}s - {note['end']:.1f}s)\n{points_str}"
         )
 
-    system = (
-        ("根據分段筆記以 Markdown 撰寫摘要，遵循以下需求：" + prompt)
-        if prompt
-        else FINAL_SYNTHESIS_SYSTEM_PROMPT
-    )
     try:
-        final_summary, _ = compose(all_points_text, system, topic, address, model_name, chat, 0.83)
+        final_summary = integrate_notes(all_points_text, topic, model_name, prompt, address)
     except Exception as exc:
         if strict:
             raise IncompleteSummary(chunk_notes, str(exc)) from exc
         final_summary = f"全片彙整失敗: {exc!s}"
     return {"chunk_notes": chunk_notes, "final_summary": final_summary}
+
+
+def integrate_notes(parts, topic, model_name, prompt, address):
+    system = (
+        ("根據分段筆記以 Markdown 撰寫摘要，遵循以下需求：" + prompt)
+        if prompt
+        else FINAL_SYNTHESIS_SYSTEM_PROMPT
+    )
+    return compose(parts, system, topic, address, model_name, chat, 0.83)[0]
 
 
 class IncompleteSummary(ValueError):
