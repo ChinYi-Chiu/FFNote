@@ -4,13 +4,13 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from core.bookmarks import routes
-from core.library import ROOT, Library
+from core.library import ROOT, Library, suggest_order
 from core.runs import note_runs
 
 
@@ -105,6 +105,29 @@ class BookmarkPageTest(unittest.TestCase):
             with patch("core.bookmarks.synthesize", return_value="總筆記") as merge:
                 self.assertEqual(client.post("/bookmarks/merge", json=data).status_code, 200)
                 self.assertEqual([n for n, _ in merge.call_args.args[0]], ["單元1", "單元2"])
+
+    @patch("core.library.chat")
+    def test_order_retry_with_fifteen_titles(self, chat):
+        titles = [f"單元{i}" for i in range(15, 0, -1)]
+
+        def reply(order):
+            response = Mock()
+            text = json.dumps({"order": order, "reason": "依單元順序"})
+            response.json.return_value = {"message": {"content": text}}
+            return response
+
+        expected = list(range(15, 0, -1))
+        chat.side_effect = [reply([2, 1]), reply(list(map(str, expected)))]
+        result = suggest_order(titles, "", "demo", self.root)
+        self.assertEqual(result["order"], expected)
+        schema = chat.call_args_list[0].args[1]["format"]["properties"]["order"]
+        self.assertEqual(schema["minItems"], 15)
+        self.assertEqual(schema["maxItems"], 15)
+        self.assertIn("2/15", chat.call_args.args[1]["messages"][0]["content"])
+        chat.side_effect = [reply([1, 1])] * 2
+        with self.assertRaisesRegex(ValueError, "重複編號"):
+            suggest_order(titles, "", "demo", self.root)
+        self.assertEqual(chat.call_count, 4)
 
     def test_companion_page(self):
         key = self.lib.save(None, "原稿", "## 重點\n\n<script>alert(1)</script>")
