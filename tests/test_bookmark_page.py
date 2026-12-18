@@ -96,3 +96,20 @@ class BookmarkPageTest(unittest.TestCase):
                 client.post("/bookmarks/delete", json={**info, "plan": plan}).status_code, 400
             )
             self.assertEqual(len(self.lib.index()[1]), 1)
+
+    def test_add_note_dialog(self):
+        session = self.root / "session-test"
+        session.mkdir()
+        run = session / "run-1.json"
+        run.write_text(json.dumps({"title": "課程", "summary": "筆記"}), encoding="utf8")
+        with TestClient(FastAPI(routes=routes(self.lib, {}))) as client:
+            page = client.get("/bookmarks").text
+            self.assertIn('id="newNote"', page)
+            client.headers["X-FFNote"] = re.search(r'<script nonce="([^"]+)"', page)[1]
+            key = client.post("/bookmarks/runs", json={}).json()[0][1]
+            create = "/bookmarks/create"
+            self.assertEqual(client.post(create, json={"run": "../bad"}).status_code, 400)
+            saved = client.post(create, json={"run": key, "folder": "收藏"}).json()["id"]
+            manual = client.post(create, json={"title": "自訂", "body": "## 內容"}).json()["id"]
+            run.unlink()
+            self.assertEqual(self.lib.read([saved, manual]), [("課程", "筆記"), ("自訂", "## 內容")])

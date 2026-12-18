@@ -840,12 +840,6 @@ with FFBlocks(title="FFNote") as demo:
                     with gr.Row():
                         pdf_button = gr.Button("下載 PDF", variant="primary")
                         md_button = gr.Button("下載 Markdown（MD）")
-                    summary = gr.Markdown()
-                    for button, ext in ((pdf_button, "pdf"), (md_button, "md")):
-                        download_data = gr.JSON(visible=False)
-                        button.click(
-                            partial(export_notes, ext), [summary, scope], download_data
-                        ).success(None, download_data, None, js=DOWNLOAD_NOTES)
                     with gr.Row():
                         folder = gr.Dropdown(
                             [ROOT],
@@ -859,6 +853,12 @@ with FFBlocks(title="FFNote") as demo:
                         )
                         add = gr.Button("收藏目前的全片筆記")
                     saved_note = gr.Markdown()
+                    summary = gr.Markdown()
+                    for button, ext in ((pdf_button, "pdf"), (md_button, "md")):
+                        download_data = gr.JSON(visible=False)
+                        button.click(
+                            partial(export_notes, ext), [summary, scope], download_data
+                        ).success(None, download_data, None, js=DOWNLOAD_NOTES)
                 with gr.Tab("系列批次") as series_tab:
                     with gr.Accordion("從歷史 Run 和書籤製作總筆記", open=False):
                         gr.Markdown(
@@ -878,8 +878,6 @@ with FFBlocks(title="FFNote") as demo:
                             label="彙整標題", value="主題總筆記", interactive=True
                         )
                         merge = gr.Button("彙整選取的筆記", variant="primary")
-                        preview = gr.Markdown()
-                        download_buttons(preview)
                         with gr.Row():
                             save_folder = gr.Dropdown(
                                 [ROOT],
@@ -890,6 +888,8 @@ with FFBlocks(title="FFNote") as demo:
                             )
                             keep = gr.Button("收藏這份總筆記")
                         saved_merge = gr.Markdown()
+                        preview = gr.Markdown()
+                        download_buttons(preview)
                     gr.Markdown("### 批次轉錄影片")
                     gr.Markdown(
                         "沿用左側模型、語言、提示詞與處理選項。每部從轉錄開始，單片的執行起點不影響這裡。"

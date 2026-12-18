@@ -33,6 +33,7 @@
       }
       button,
       input,
+      textarea,
       select {
         font: inherit;
         color: inherit;
@@ -44,6 +45,7 @@
       button,
       input[type="search"],
       select,
+      dialog textarea,
       dialog input {
         border: 1px solid var(--line);
         border-radius: 8px;
@@ -356,9 +358,13 @@
         width: min(430px, 94vw);
         padding: 22px;
       }
+      #newNote { width: min(540px, 94vw); }
+      #newNote textarea { resize: vertical; min-height: 110px; max-height: 35dvh; }
+      #noteError { color: #b32424; }
       dialog::backdrop {
         background: #10251d52;
       }
+      dialog textarea,
       dialog input,
       dialog select {
         width: 100%;
@@ -435,6 +441,8 @@
         .search {
           margin: 6px 0;
         }
+        header .brand { display: none; }
+        header button { padding: 6px; }
         header strong,
         #status {
           display: none;
@@ -454,7 +462,7 @@
         <svg viewBox="0 0 24 24"><path d="M6 4h12v17l-6-4-6 4zM9 9h6" /></svg>FFNote
       </div>
       <strong>我的書籤</strong><small class="grow truncate" id="status" role="status"></small
-      ><button id="refresh">重新整理</button><button id="merge" class="primary" disabled>彙整筆記</button>
+      ><button id="refresh">重新整理</button><button id="addNote" disabled>＋ 新增筆記</button><button id="merge" class="primary" disabled>彙整筆記</button>
     </header>
     <main>
       <aside>
@@ -499,6 +507,20 @@
     </main>
     <div id="menu" hidden></div>
     <div id="toast" role="status" hidden></div>
+    <dialog id="newNote" aria-labelledby="newHeading">
+      <form id="noteForm">
+        <h2 id="newHeading">新增筆記</h2>
+        <label>來源<select id="sourceRun"><option value="">自行撰寫或貼上 Markdown</option></select></label>
+        <label>標題<input id="noteTitle" maxlength="200" required placeholder="輸入筆記標題" /></label>
+        <label>收藏位置<select id="destination"></select></label>
+        <label id="contentBox">內容<textarea id="noteText" rows="7" required placeholder="輸入或貼上筆記內容"></textarea></label>
+        <div id="noteError" role="alert"></div>
+        <div class="row">
+          <button type="button" id="cancelNote">取消</button>
+          <button class="primary" id="submitNote">加入書籤</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="dialog">
       <form id="form">
         <h2 id="heading"></h2>
@@ -717,6 +739,7 @@
         $("check").checked = count > 0 && count === rows.length;
         $("check").indeterminate = count > 0 && count < rows.length;
         $("count").textContent = rows.length + " 份 · 已選 " + selected.size;
+        $("addNote").disabled = busy;
         $("merge").disabled = busy || selected.size < 2;
         $("remove").disabled = $("move").disabled = $("clear").disabled = !selected.size;
         $("merge").textContent = busy
@@ -787,7 +810,7 @@
         current = id;
         render();
         $("body").replaceChildren(
-          el("div", "empty", id ? "讀取中…" : "在主頁產生筆記後，按「收藏目前的全片筆記」。"),
+          el("div", "empty", id ? "讀取中…" : "按「新增筆記」開始撰寫或收藏歷史筆記。"),
         );
         if (!id) return;
         const data = await api("read", { keys: [id] });
@@ -926,6 +949,59 @@
           $("status").textContent = "";
         }
       };
+      const editor = $("newNote"), source = $("sourceRun");
+      let runRequest = 0;
+      $("addNote").onclick = async () => {
+        const request = ++runRequest;
+        $("noteForm").reset();
+        $("noteError").textContent = "";
+        $("destination").replaceChildren(
+          ...tree().map(([name, depth]) => new Option("　".repeat(depth) + name, name, false, name === (folder || db.root))),
+        );
+        source.replaceChildren(new Option("自行撰寫或貼上 Markdown", ""));
+        source.onchange();
+        editor.showModal();
+        $("noteTitle").focus();
+        try {
+          const runs = await api("runs");
+          if (request !== runRequest || !editor.open) return;
+          for (const [label, key] of runs) source.add(new Option("歷史紀錄 · " + label, key));
+        } catch (error) {
+          $("noteError").textContent = "無法讀取歷史紀錄，仍可自行撰寫。";
+        }
+      };
+      source.onchange = () => {
+        const importing = !!source.value;
+        $("contentBox").hidden = $("noteText").disabled = importing;
+        $("noteTitle").required = !importing;
+        $("noteTitle").placeholder = importing ? "留空沿用影片名稱" : "輸入筆記標題";
+      };
+      $("cancelNote").onclick = () => editor.close();
+      editor.oncancel = (e) => { if ($("submitNote").disabled) e.preventDefault(); };
+      $("noteForm").onsubmit = async (e) => {
+        e.preventDefault();
+        if ($("submitNote").disabled) return;
+        const target = $("destination").value;
+        $("submitNote").disabled = $("cancelNote").disabled = true;
+        try {
+          const { id } = await api("create", {
+            title: $("noteTitle").value.trim(), folder: target, run: source.value,
+            body: source.value ? "" : $("noteText").value,
+          });
+          editor.close();
+          toast("已加入書籤");
+          db = await api("index");
+          if (draft) return render();
+          folder = target;
+          $("query").value = "";
+          await read(id);
+        } catch (error) {
+          if (editor.open) $("noteError").textContent = error.message;
+          else toast("已收藏，請重新整理清單");
+        } finally {
+          $("submitNote").disabled = $("cancelNote").disabled = false;
+        }
+      };
       $("save").onclick = async () => {
         const r = await ask("收藏總筆記", { name: draft.title, parent: folder || db.root });
         if (!r) return;
@@ -959,7 +1035,7 @@
         }
       };
       window.onfocus = () => {
-        if (db && !$("dialog").open && !dragging) refresh();
+        if (db && !$("dialog").open && !editor.open && !dragging) refresh();
       };
       refresh();
     </script>

@@ -12,6 +12,7 @@ from markdown_it import MarkdownIt
 from core.library import ROOT, synthesize
 from core.notes_export import render_pdf
 from core.ollama import list_models
+from core.runs import note_runs
 
 
 def reader(body):
@@ -52,6 +53,15 @@ def routes(library, prompts):
         try:
             if action == "index":
                 return library.catalog()
+            if action == "runs":
+                return note_runs(library.path.parent)
+            if action == "create":
+                if data.get("run"):
+                    name, body = note_runs(library.path.parent, [data["run"]])[0]
+                    title = title.strip() or name
+                else:
+                    body = data["body"]
+                return {"id": library.save(folder, title, body)}
             if action == "folder":
                 library.change_folder(folder, data.get("parent", ROOT), data.get("previous"))
             elif action == "rename":
