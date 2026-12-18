@@ -19,6 +19,8 @@
         box-sizing: border-box;
       }
       :root {
+        --surface: white;
+        --accent-ink: white;
         --ink: #203230;
         --dim: #667672;
         --line: #dee6e2;
@@ -27,6 +29,19 @@
         --paper: #f4f7f5;
         --red: #b73830;
       }
+      body.dark {
+        --surface: #1a2225;
+        --paper: #12191c;
+        --ink: #e7f0ed;
+        --dim: #a7bcb6;
+        --line: #394b4d;
+        --green: #80dfbd;
+        --accent-ink: #102820;
+        --pale: #22483e;
+        --red: #ff9894;
+      }
+      #tools select { width: 100%; }
+      #tools .actions { display: grid; gap: 10px; }
       body {
         margin: 0;
         font:
@@ -34,7 +49,7 @@
           "Microsoft JhengHei",
           sans-serif;
         color: var(--ink);
-        background: white;
+        background: var(--surface);
       }
       h1,
       h2,
@@ -59,7 +74,7 @@
       dialog input {
         border: 1px solid var(--line);
         border-radius: 8px;
-        background: white;
+        background: var(--surface);
         padding: 7px 12px;
       }
       button,
@@ -86,7 +101,7 @@
       button.primary,
       .primary:hover:not(:disabled) {
         background: var(--green);
-        color: white;
+        color: var(--accent-ink);
         border-color: transparent;
       }
       .primary:hover:not(:disabled) {
@@ -98,7 +113,7 @@
         padding: 5px 7px;
       }
       button.flat:hover:not(:disabled) {
-        background: #102c2210;
+        background: var(--pale);
       }
       button.danger {
         color: var(--red);
@@ -135,7 +150,7 @@
         width: 30px;
         height: 32px;
         fill: var(--green);
-        color: white;
+        color: var(--accent-ink);
         stroke-width: 1.6;
         background: var(--green);
         padding: 4px;
@@ -203,7 +218,7 @@
       }
       .entry.drop {
         box-shadow: inset 0 0 0 2px var(--green);
-        background: #cff6de;
+        background: var(--pale);
       }
       .folder {
         padding: 6px 6px 6px 11px;
@@ -245,7 +260,7 @@
       input[type="search"] {
         width: 100%;
         padding-left: 36px;
-        background: #f8faf9;
+        background: var(--paper);
       }
       input[type="checkbox"] {
         accent-color: var(--green);
@@ -256,13 +271,13 @@
         cursor: pointer;
       }
       .note {
-        border-top: 1px solid #e9eeeb;
+        border-top: 1px solid var(--line);
         padding: 16px 13px 16px 18px;
         gap: 12px;
       }
       .note.active {
         box-shadow: inset 3px 0 var(--green);
-        background: #edf7f2;
+        background: var(--pale);
       }
       .note b {
         display: block;
@@ -306,11 +321,11 @@
         border-left: 4px solid #77bba2;
         padding-left: 15px;
         margin-left: 0;
-        color: #465952;
+        color: var(--dim);
       }
       article pre,
       article code {
-        background: #f0f4f2;
+        background: var(--paper);
         padding: 3px 6px;
         border-radius: 5px;
         white-space: pre-wrap;
@@ -349,7 +364,7 @@
         border: 1px solid var(--line);
         box-shadow: 0 12px 44px #132f2620;
         color: var(--ink);
-        background: white;
+        background: var(--surface);
       }
       #menu {
         position: fixed;
@@ -370,7 +385,7 @@
       }
       #newNote { width: min(540px, 94vw); }
       #newNote textarea { resize: vertical; min-height: 110px; max-height: 35dvh; }
-      #noteError { color: #b32424; }
+      #noteError { color: var(--red); }
       dialog::backdrop {
         background: #10251d52;
       }
@@ -472,7 +487,7 @@
         <svg viewBox="0 0 24 24"><path d="M6 4h12v17l-6-4-6 4zM9 9h6" /></svg>FFNote
       </div>
       <strong>我的書籤</strong><small class="grow truncate" id="status" role="status"></small
-      ><button id="refresh">重新整理</button><button id="addNote" disabled>＋ 新增筆記</button><button id="merge" class="primary" disabled>彙整筆記</button>
+      ><button id="settings" aria-label="主題與備份" title="主題與備份">設定</button><button id="refresh">重新整理</button><button id="addNote" disabled>＋ 新增筆記</button><button id="merge" class="primary" disabled>彙整筆記</button>
     </header>
     <main>
       <aside>
@@ -517,6 +532,23 @@
     </main>
     <div id="menu" hidden></div>
     <div id="toast" role="status" hidden></div>
+    <dialog id="tools" aria-labelledby="toolsTitle">
+      <h2 id="toolsTitle">主題與備份</h2>
+      <label>顯示主題（與主頁同步）
+        <select id="ffnote-theme">
+          <option value="system">跟隨系統</option><option value="light">淺色主題</option>
+          <option value="dark">深色主題</option>
+        </select>
+      </label>
+      <p>備份包含全部書籤、筆記內容及空資料夾，不含歷史紀錄。請妥善保管 JSON 檔。</p>
+      <div class="actions">
+        <button id="backup">匯出全部書籤</button>
+        <button id="restore">匯入書籤備份</button>
+        <input type="file" id="archive" accept=".json,application/json" hidden />
+      </div>
+      <p id="backupStatus" role="status"></p>
+      <div class="row"><button id="doneTools">關閉</button></div>
+    </dialog>
     <dialog id="newNote" aria-labelledby="newHeading">
       <form id="noteForm">
         <h2 id="newHeading">新增筆記</h2>
@@ -544,6 +576,7 @@
     </dialog>
     <script nonce="__TOKEN__">
       "use strict";
+      (__THEME_JS__)();
       const $ = (id) => document.getElementById(id);
       const icons = {
         all: "M3 4h7v7H3zM14 4h7v7h-7zM3 15h7v6H3zM14 15h7v6h-7z",
@@ -1043,6 +1076,50 @@
       };
       $("more").onclick = (e) => menu(e, noteMenu(note(current)));
       $("create").onclick = () => newFolder(folder || db.root);
+      $("settings").onclick = () => {
+        $("backupStatus").textContent = "";
+        $("tools").showModal();
+      };
+      $("doneTools").onclick = () => $("tools").close();
+      async function archiveTask(work) {
+        $("backup").disabled = $("restore").disabled = true;
+        const status = $("backupStatus");
+        status.textContent = "處理中…";
+        try {
+          status.textContent = await work();
+        } catch (error) {
+          status.textContent = error.message;
+        } finally {
+          $("backup").disabled = $("restore").disabled = false;
+        }
+      }
+      $("backup").onclick = () => archiveTask(async () => {
+        const data = await api("export");
+        const link = document.createElement("a");
+        link.download = "FFNote-bookmarks-" + new Date().toISOString().slice(0, 10) + ".json";
+        link.href = URL.createObjectURL(new Blob([JSON.stringify(data)], {type: "application/json"}));
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+        return "已匯出 " + data.notes.length + " 份筆記。";
+      });
+      $("restore").onclick = () => $("archive").click();
+      $("archive").onchange = (event) => {
+        const file = event.target.files[0];
+        if (!file) return;
+        event.target.value = "";
+        archiveTask(async () => {
+          let data;
+          try { data = JSON.parse(await file.text()); }
+          catch { throw Error("無法讀取備份，請選擇有效的 JSON 檔案。"); }
+          const counts = await api("check-import", data);
+          if (!confirm("匯入 " + counts.notes + " 份筆記、" + counts.folders +
+            " 個資料夾？會保留現有內容，跳過相同紀錄。")) return "已取消匯入。";
+          const result = await api("import", data);
+          await refresh();
+          return "已新增 " + result.folders + " 個資料夾、" + result.added +
+            " 份筆記，略過 " + result.skipped + " 份重複筆記。";
+        });
+      };
       $("refresh").onclick = () => refresh();
       $("query").oninput = list;
       $("clear").onclick = () => {

@@ -12,6 +12,7 @@ from markdown_it import MarkdownIt
 from starlette.routing import Mount
 from starlette.staticfiles import StaticFiles
 
+from core.backup import export_library, import_library, validate
 from core.library import ROOT, synthesize
 from core.notes_export import render_pdf
 from core.ollama import list_models
@@ -81,7 +82,9 @@ def routes(library, prompts):
     def page():
         template = Path(__file__).with_name("bookmarks.html").read_text(encoding="utf8")
         return HTMLResponse(
-            template.replace("__TOKEN__", token),
+            template.replace("__TOKEN__", token).replace(
+                "__THEME_JS__", Path(__file__).with_name("theme.js").read_text(encoding="utf8")
+            ),
             headers={
                 "Cache-Control": "no-store",
                 "Referrer-Policy": "no-referrer",
@@ -102,6 +105,13 @@ def routes(library, prompts):
         folder = data.get("folder", ROOT)
         title = data.get("title", "")
         try:
+            if action == "export":
+                return export_library(library)
+            if action == "check-import":
+                validate(data)
+                return {"folders": len(data["folders"]), "notes": len(data["notes"])}
+            if action == "import":
+                return import_library(library, data)
             if action == "index":
                 return library.catalog()
             if action == "runs":

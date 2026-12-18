@@ -2,6 +2,7 @@ import json
 from base64 import b64encode
 from dataclasses import replace
 from functools import partial
+from pathlib import Path
 
 import gradio as gr
 
@@ -678,6 +679,10 @@ with FFBlocks(title="FFNote") as demo:
     warning = gr.Textbox(visible=False)
     with gr.Row():
         gr.Markdown("# 🎙️ FFNote · 語音轉錄與筆記")
+        gr.HTML("""<select id="ffnote-theme" aria-label="顯示主題"
+          style="padding:8px;background:var(--block-background-fill);color:var(--body-text-color);border:1px solid var(--border-color-primary);border-radius:8px">
+          <option value="system">跟隨系統</option><option value="light">淺色主題</option>
+          <option value="dark">深色主題</option></select>""")
         open_library = gr.Button("書籤 ↗", scale=0, min_width=120, variant="primary")
         open_library.click(
             None,
@@ -945,6 +950,7 @@ with FFBlocks(title="FFNote") as demo:
             file = gr.File(label="最新匯出（修改後請重新匯出）", interactive=False)
 
     book_outputs = [selected_runs, picks, folder, batch_folder, save_folder]
+    demo.load(None, js=(Path(__file__).parent / "core/theme.js").read_text(encoding="utf8"))
     demo.load(refresh_library, None, book_outputs)
     refresh_notes.click(refresh_library, None, book_outputs)
     series_tab.select(refresh_library, None, book_outputs, show_progress="hidden")
