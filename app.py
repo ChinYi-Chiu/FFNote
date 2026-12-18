@@ -981,7 +981,42 @@ with FFBlocks(title="FFNote") as demo:
     keep.click(save_bookmark, [save_folder, combined_title, preview], saved_merge, **QUEUE)
     expand.click(expand_list, list_url, lines)
     summarize.change(batch_options, summarize, [collect, combine])
-    launch.click(
+    confirm_js = (Path(__file__).parent / "core/confirm.js").read_text(encoding="utf8")
+    confirm_js = confirm_js.replace("__STAGES__", json.dumps(STAGES, ensure_ascii=False))
+    confirm_inputs = [
+        stage,
+        whisper,
+        whisper_address,
+        model,
+        address,
+        script,
+        correct,
+        summarize,
+        translate,
+        target,
+        detect,
+        mode,
+        preset_prompt,
+        thread_limit,
+        cpu_only,
+        *resource_inputs,
+    ]
+    confirmed_single = gr.Textbox(visible=False)
+    confirmed_batch = gr.Textbox(visible=False)
+    for button, signal, is_batch in (
+        (submit, confirmed_single, False),
+        (launch, confirmed_batch, True),
+    ):
+        button.click(
+            None,
+            confirm_inputs + ([lines, collect, batch_folder, combine, preload] if is_batch else []),
+            signal,
+            js=confirm_js.replace("__BATCH__", json.dumps(is_batch)),
+            queue=False,
+            trigger_mode="once",
+            show_progress="hidden",
+        )
+    confirmed_batch.change(
         lambda m, a, c: preflight(m, a, c, "auto"), [model, address, checked], warning
     ).success(
         lambda msg: msg,
@@ -1099,7 +1134,7 @@ with FFBlocks(title="FFNote") as demo:
         load_outputs,
         **QUEUE,
     )
-    submit.click(preflight, [model, address, checked, stage], warning).success(
+    confirmed_single.change(preflight, [model, address, checked, stage], warning).success(
         lambda msg: msg,
         warning,
         warning,
