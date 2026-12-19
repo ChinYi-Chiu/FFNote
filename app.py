@@ -15,6 +15,7 @@ from core.library import ROOT, Library, synthesize
 from core.notes_export import SCOPES, render_pdf, select_notes
 from core.ollama import list_models, normalize_endpoint
 from core.pipeline import OFFLINE, SCRIPTS, STAGES, Pipeline, Settings
+from core.prompts import PROMPTS, ROLES
 from core.remote_whisper import check_server
 from core.resilience import Control, export_csv
 from core.runs import available, note_runs, restore, restore_visible
@@ -22,13 +23,6 @@ from core.series import playlist, retry_merge, run_series
 from core.speakers import names
 from core.timing import display
 
-ROLES = ["通用", "電子工程師", "音樂家", "醫學講師", "軟體工程師"]
-PROMPTS = {
-    "技術筆記": "",
-    "會議紀錄": "整理議題、決議、待辦、負責人和期限，未提及者請勿推測。",
-    "課程複習": "整理學習目標、概念、例子和複習問題。",
-    "快速導讀": "用五個短句列出最值得記住的內容。",
-}
 LANGUAGES = ["英文", "日文", "韓文", "法文", "德文", "西班牙文", "繁體中文", "簡體中文"]
 TRACKS = {
     "raw": "原始逐字稿",

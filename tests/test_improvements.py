@@ -112,6 +112,43 @@ class WorkloadTest(unittest.TestCase):
         self.assertEqual(len(result["chunk_notes"]), 30)
         self.assertIn("第29課", str(result["chunk_notes"][-1]))
 
+    def test_36_notes_stalled_reduction(self):
+        for ctx in (4096, 8192):
+            with self.subTest(ctx=ctx), patch("core.synthesis.context_size", return_value=ctx):
+                calls = []
+
+                def echo(address, payload, timeout, calls=calls, ctx=ctx):
+                    calls.append(payload)
+                    self.assertLess(len(calls), 170)
+                    system, user = (m["content"] for m in payload["messages"])
+                    self.assertLess(len((system + user).encode()), ctx)
+                    self.assertIn("考前", system)
+                    response = Mock()
+                    response.json.return_value = {"message": {"content": user.split("\n", 1)[1]}}
+                    return response
+
+                notes = [
+                    f"單元{i} " + "重要公式" * (100 if ctx == 4096 else 225) + f" 結尾{i}"
+                    for i in range(36)
+                ]
+                answer, details = compose(notes, "考前複習", "數學", "", "demo", echo)
+                self.assertIn("節錄", answer)
+                self.assertEqual(details, notes)
+                for i in range(36):
+                    self.assertIn(f"單元{i} ", answer)
+
+    def test_final_group_needs_no_extra_reduction(self):
+        replies = iter(["a" * 2230, "b" * 2230, "完整摘要"])
+
+        def generate(*args):
+            response = Mock()
+            response.json.return_value = {"message": {"content": next(replies)}}
+            return response
+
+        answer, details = compose(["a" * 2350, "b" * 2350], "摘要", "課程", "", "demo", generate)
+        self.assertEqual(answer, "完整摘要")
+        self.assertEqual(len(details), 2)
+
     def test_truncated_synthesis_retry(self):
         request = Mock()
         request.return_value.json.side_effect = [

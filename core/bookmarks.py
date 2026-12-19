@@ -16,6 +16,7 @@ from core.backup import export_library, import_library, validate
 from core.library import ROOT, suggest_order, synthesize
 from core.notes_export import render_pdf
 from core.ollama import list_models
+from core.prompts import ROLES
 from core.runs import note_runs
 
 _DELIMITERS = {"$$": "$$", r"\[": r"\]", r"\(": r"\)", "$": "$"}
@@ -94,6 +95,13 @@ def routes(library, prompts):
         return HTMLResponse(
             template.replace(
                 "__RD_JS__", Path(__file__).with_name("rd.js").read_text(encoding="utf8")
+            )
+            .replace(
+                "__ROLE_OPTIONS__", "".join(f"<option>{escape(role)}</option>" for role in ROLES)
+            )
+            .replace(
+                "__PROMPT_OPTIONS__",
+                "".join(f"<option>{escape(name)}</option>" for name in prompts),
             )
             .replace("__TOKEN__", token)
             .replace(
@@ -224,6 +232,15 @@ def routes(library, prompts):
                         )
                     progress(0, "讀取所選筆記")
                     items = library.read(keys)
+                    role = (
+                        prefs.get("custom_role", "").strip()
+                        if prefs.get("mode") == "進階版"
+                        else prefs.get("preset_role", "通用")
+                    )
+                    if role and role != "通用":
+                        if len(role) > 60 or len(role.splitlines()) > 1:
+                            raise ValueError("角色請使用 60 字以內的單行名稱。")
+                        prompt = f"以{role}的角度整理。\n" + prompt
                     prompt = "按資料編號順序整理，保留前後概念的連貫性和先備知識。\n" + prompt
                     body = synthesize(
                         items,

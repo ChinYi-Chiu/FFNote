@@ -595,6 +595,18 @@
         <option value="picked">依勾選順序</option><option disabled value="custom">自訂順序</option></select></label>
       <div id="orderList"></div>
       <label>彙整後的筆記儲存位置<select id="orderFolder"></select></label>
+      <details id="mergePrompts">
+        <summary style="cursor:pointer">提示詞設定 · <span id="promptLabel"></span></summary>
+        <label>設定方式<select id="mergeMode"><option>簡易版</option><option>進階版</option></select></label>
+        <div id="mergeSimple">
+          <label>彙整角色<select id="mergeRole">__ROLE_OPTIONS__</select></label>
+          <label>總結範本<select id="mergePreset">__PROMPT_OPTIONS__</select></label>
+        </div>
+        <div id="mergeAdvanced" hidden>
+          <label>角色或領域背景<input id="mergeCustomRole" maxlength="60" placeholder="例如：考前衝刺班講師"></label>
+          <label>自訂總結提示詞<textarea id="mergeCustom" rows="4" placeholder="描述這份總筆記要整理的內容與格式"></textarea></label>
+        </div>
+      </details>
       <p id="orderInfo"></p>
       <p id="reason" role="status"></p>
       <div class="row"><button id="orderCancel">取消</button>
@@ -844,6 +856,25 @@
           ...tree().map(([f, depth]) => new Option("　".repeat(depth) + f, f)),
         );
         $("orderFolder").value = db.root;
+        $("mergePrompts").open = false;
+        function choose(id, value) {
+          $(id).value = value || "";
+          if ($(id).selectedIndex < 0) $(id).selectedIndex = 0;
+        }
+        choose("mergeMode", preferences.mode);
+        choose("mergeRole", preferences.preset_role);
+        choose("mergePreset", preferences.preset_prompt);
+        $("mergeCustomRole").value = preferences.custom_role || "";
+        $("mergeCustom").value = preferences.custom_prompt || "";
+        function updatePrompt() {
+          const advanced = $("mergeMode").value === "進階版";
+          $("mergeSimple").hidden = advanced;
+          $("mergeAdvanced").hidden = !advanced;
+          $("promptLabel").textContent = advanced ? "進階版 · 自訂需求"
+            : "簡易版 · " + $("mergeRole").value + " · " + $("mergePreset").value;
+        }
+        $("mergePrompts").onchange = updatePrompt;
+        updatePrompt();
         $("orderHeading").textContent = "確認彙整順序（" + rows.length + " 份）";
         $("orderSort").value = initial;
         $("orderInfo").textContent = "自動分析只傳送標題。按「開始彙整」才送出筆記內容。\n" +
@@ -929,6 +960,13 @@
           $("orderOk").onclick = () => {
             const name = $("orderTitle").value.trim();
             if (!name) return $("orderTitle").focus();
+            Object.assign(preferences, {
+              mode: $("mergeMode").value,
+              preset_role: $("mergeRole").value,
+              preset_prompt: $("mergePreset").value,
+              custom_role: $("mergeCustomRole").value,
+              custom_prompt: $("mergeCustom").value.trim(),
+            });
             finish({ name, keys: rows.map(n => n.id), folder: $("orderFolder").value });
           };
         });

@@ -1,7 +1,7 @@
 """Pack intact sections into bounded prompts and keep detailed first-pass notes."""
 
 from core.guard import context_size
-from core.resilience import checkpoints
+from core.resilience import checkpoints, warn
 from core.timing import report, step
 
 
@@ -23,6 +23,22 @@ def pack(parts, budget):
     return groups
 
 
+def _excerpt(text, limit):
+    """Keep complete lines where possible. The full first pass is stored separately."""
+    if len(text.encode()) <= limit:
+        return text
+    # Do not repeatedly take only the first source when a model echoes a group.
+    blocks = [b for b in text.split("\n\n") if b.strip()]
+    if 1 < len(blocks) <= limit // 24:
+        share = (limit + 2) // len(blocks) - 2
+        return "\n\n".join(_excerpt(b, share) for b in blocks)
+    prefix = text.encode()[: limit - 3].decode(errors="ignore")
+    end = max(prefix.rfind(mark) for mark in ("\n", "。", "！", "？", ". "))
+    if end >= len(prefix) // 2:
+        prefix = prefix[: end + 1]
+    return prefix.rstrip() + "…"
+
+
 def compose(parts, system, topic, address, model, chat, position=0.95):
     ctx = context_size(address, model)
     with checkpoints("merge", [parts, system, topic, address, model, ctx]) as resume:
@@ -41,6 +57,7 @@ def _compose(parts, system, topic, address, model, chat, position, resume):
     detail = []
     level = 1
     retry = False
+    excerpted = False
     while True:
         multiple = len(groups) > 1
         results = []
@@ -57,6 +74,7 @@ def _compose(parts, system, topic, address, model, chat, position, resume):
             )
             if multiple:
                 target = max(80, min(450, len(chunk.encode()) // (10 if retry else 6)))
+                instruction += "本輪只擷取供最終摘要使用的素材，證明與詳細解說留到最後。"
                 instruction += f"本輪限 {target} 字以內，僅整理所附部分，保留需求指定的具體細節與對應編號，供下一輪整合。最終格式留待最後一輪。"
                 if retry:
                     instruction += "上次結果過長，請刪除引言與重複敘述，只回傳高資訊量條列。"
@@ -94,16 +112,29 @@ def _compose(parts, system, topic, address, model, chat, position, resume):
                 return answer
 
             with step(label):
-                results.append(resume(f"{level}-{int(retry)}-{i}", generate))
+                prefix = "excerpt-" if excerpted else ""
+                results.append(resume(f"{prefix}{level}-{int(retry)}-{i}", generate))
         if not multiple:
-            return results[0], detail
+            answer = results[0]
+            if excerpted:
+                answer += "\n\n> 部分中間筆記過長，總覽採用節錄。完整細節請對照分組重點或分段筆記。"
+            return answer, detail
         if level == 1 and not detail:
             detail = results
-        if sum(len(s.encode()) for s in results) >= sum(len(s.encode()) for s in groups) * 0.92:
+        next_groups = pack(results, budget)
+        size = sum(len(s.encode()) for s in results)
+        previous = sum(len(s.encode()) for s in groups)
+        # Fewer groups is progress even if the text shrank by less than 8%.
+        if len(next_groups) >= len(groups) and size >= previous * 0.92:
             if not retry:
                 retry = True
                 continue
-            raise ValueError("模型未能縮短中間筆記，請調整提示詞或更換模型。")
+            # Reserve room for at least two consecutive groups per request.
+            # Keep every group represented, including the end of a long series.
+            warn(f"第 {level} 輪重新精簡後仍過長（{previous} → {size} bytes），改用分組節錄。")
+            excerpted = True
+            limit = (budget - 2) // 2
+            next_groups = pack([_excerpt(s, limit) for s in results], budget)
         retry = False
-        groups = pack(results, budget)
+        groups = next_groups
         level += 1
