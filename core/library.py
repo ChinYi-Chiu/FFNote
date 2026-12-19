@@ -115,13 +115,25 @@ class Library:
                 db.executemany("DELETE FROM folders WHERE name=?", [(n,) for n in names])
             return plan
 
-    def save(self, folder, title, body):
+    def save(self, folder, title, body, *, result_id=None):
         folder, title = folder_name(folder), (title or "").strip()
         if not title or not (body or "").strip():
             raise ValueError("請先產生或載入筆記，並填寫標題。")
-        key = uuid4().hex
+        key = result_id or uuid4().hex
         with self.connect() as db:
-            if folder != ROOT:
+            if result_id:
+                # A retry can follow a committed insert whose acknowledgement was lost.
+                db.execute("BEGIN IMMEDIATE")
+                existing = db.execute(
+                    "SELECT folder,title,body FROM notes WHERE id=?", (key,)
+                ).fetchone()
+                if existing:
+                    if existing != (folder, title, body):
+                        raise ValueError("先前儲存的筆記已異動，請確認書籤。")
+                    return key
+                if folder != ROOT and folder not in self.tree(db):
+                    raise ValueError("指定的分類已不存在。")
+            elif folder != ROOT:
                 db.execute("INSERT OR IGNORE INTO folders VALUES(?,?)", (folder, ROOT))
             db.execute(
                 "INSERT INTO notes(id,folder,title,body) VALUES(?,?,?,?)",

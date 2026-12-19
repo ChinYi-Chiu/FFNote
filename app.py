@@ -3,6 +3,7 @@ from base64 import b64encode
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from uuid import uuid4
 
 import gradio as gr
 
@@ -488,7 +489,7 @@ def refresh_library():
     return (
         gr.update(choices=note_runs(), value=[]),
         gr.update(choices=choices, value=[]),
-        *(gr.update(choices=folders) for _ in range(3)),
+        *(gr.update(choices=folders) for _ in range(2)),
     )
 
 
@@ -505,10 +506,56 @@ def save_bookmark(folder, title, body, pipeline=None):
     return "已收藏，可從右上角「書籤」查看。"
 
 
+def prepare_merge(selected_runs, keys, title):
+    title = title.strip()
+    if not title:
+        raise gr.Error("請填寫彙整標題。")
+    try:
+        runs = note_runs(selected=selected_runs or [])
+        books = library.read(keys) if keys else []
+        catalog = library.catalog()
+    except Exception as exc:
+        raise gr.Error(f"無法讀取來源，請更新清單 · {exc}") from exc
+    items = runs + books
+    if len(items) < 2:
+        raise gr.Error("請至少勾選兩份筆記。")
+    folders = [ROOT, *sorted(catalog["folders"])]
+    locations = {row["id"]: row["folder"] for row in catalog["notes"]}
+    origins = ["歷史 Run"] * len(runs) + [locations.get(k, ROOT) for k in dict.fromkeys(keys or [])]
+    default = origins[0] if not runs and len(set(origins)) == 1 and origins[0] in folders else ROOT
+    lines = [
+        f"{i}. 【{origin}】{' '.join(name.splitlines())}"
+        for i, (origin, (name, _)) in enumerate(zip(origins, items, strict=True), 1)
+    ]
+    return (
+        (title, items, folders),
+        gr.update(visible=False),
+        gr.update(visible=True),
+        f"《{title}》\n" + "\n".join(lines),
+        gr.update(choices=folders, value=default),
+    )
+
+
+def cancel_merge():
+    return None, gr.update(visible=True), gr.update(visible=False)
+
+
+def store_merge(result):
+    if not result:
+        return gr.skip(), gr.skip(), gr.skip()
+    key, folder, title, body = result
+    try:
+        library.save(folder, title, body, result_id=key)
+    except Exception as exc:  # noqa: BLE001 - preserve generated output even on storage failure
+        message = f"彙整完成，但儲存失敗（{folder}）· {exc}。可下載或重試儲存。"
+        gr.Warning(message)
+        return result, message, gr.update(visible=True)
+    return None, f"已儲存至：{folder}", gr.update(visible=False)
+
+
 def merge_bookmarks(
-    selected_runs,
-    keys,
-    title,
+    plan,
+    folder,
     address,
     checked,
     model,
@@ -526,12 +573,12 @@ def merge_bookmarks(
     shared,
     progress=gr.Progress(),  # noqa: B008
 ):
+    if not plan or folder not in plan[2]:
+        raise gr.Error("請重新確認來源與儲存位置。")
+    title, items, _ = plan
     endpoint = checked_endpoint(address, checked)
     try:
-        items = note_runs(selected=selected_runs or []) + (library.read(keys) if keys else [])
-        if len(items) < 2:
-            raise ValueError("請至少勾選兩份筆記。")
-        return title, synthesize(
+        body = synthesize(
             items,
             title,
             endpoint,
@@ -546,6 +593,7 @@ def merge_bookmarks(
         )
     except Exception as exc:
         raise gr.Error(f"彙整失敗 · {exc}") from exc
+    return (*cancel_merge(), body, *store_merge((uuid4().hex, folder, title, body)))
 
 
 def batch(
@@ -879,33 +927,42 @@ with FFBlocks(title="FFNote") as demo:
                         ).success(None, download_data, None, js=DOWNLOAD_NOTES)
                 with gr.Tab("系列批次") as series_tab:
                     with gr.Accordion("從歷史 Run 和書籤製作總筆記", open=False):
-                        gr.Markdown(
-                            "可跨清單選取至少兩份筆記，沿用左側模型與提示詞，不會重新聽寫。"
-                        )
-                        selected_runs = gr.Dropdown(
-                            [],
-                            multiselect=True,
-                            interactive=True,
-                            label="歷史 Run（只列出有筆記的紀錄）",
-                        )
-                        picks = gr.Dropdown(
-                            [], multiselect=True, interactive=True, label="書籤筆記"
-                        )
-                        refresh_notes = gr.Button("更新筆記清單並清除選取")
-                        combined_title = gr.Textbox(
-                            label="彙整標題", value="主題總筆記", interactive=True
-                        )
-                        merge = gr.Button("彙整選取的筆記", variant="primary")
-                        with gr.Row():
-                            save_folder = gr.Dropdown(
-                                [ROOT],
-                                value=ROOT,
-                                interactive=True,
-                                allow_custom_value=True,
-                                label="總筆記收藏位置",
+                        merge_plan = gr.State(None)
+                        unsaved_merge = gr.State(None)
+                        with gr.Column() as choose_sources:
+                            gr.Markdown(
+                                "可跨清單選取至少兩份筆記，沿用左側模型與提示詞，不會重新聽寫。"
                             )
-                            keep = gr.Button("收藏這份總筆記")
-                        saved_merge = gr.Markdown()
+                            selected_runs = gr.Dropdown(
+                                [],
+                                multiselect=True,
+                                interactive=True,
+                                label="歷史 Run（只列出有筆記的紀錄）",
+                            )
+                            picks = gr.Dropdown(
+                                [], multiselect=True, interactive=True, label="書籤筆記"
+                            )
+                            refresh_notes = gr.Button("更新筆記清單並清除選取")
+                            combined_title = gr.Textbox(
+                                label="彙整標題", value="主題總筆記", interactive=True
+                            )
+                            merge = gr.Button("彙整選取的筆記", variant="primary")
+                        with gr.Column(visible=False) as confirm_sources:
+                            gr.Markdown("### 確認彙整順序與儲存位置")
+                            source_order = gr.Textbox(
+                                label="依下列順序彙整（歷史 Run 在前，書籤在後）",
+                                interactive=False,
+                                lines=4,
+                                max_lines=12,
+                            )
+                            save_folder = gr.Dropdown(
+                                [ROOT], value=ROOT, label="儲存位置", interactive=True
+                            )
+                            with gr.Row():
+                                cancel_sources = gr.Button("取消並修改選取")
+                                start_merge = gr.Button("確認並開始彙整", variant="primary")
+                        saved_merge = gr.Textbox(label="總筆記儲存狀態", interactive=False, lines=1)
+                        retry_save = gr.Button("重試儲存", visible=False)
                         preview = gr.Markdown()
                         download_buttons(preview)
                     gr.Markdown("### 批次轉錄影片")
@@ -966,21 +1023,28 @@ with FFBlocks(title="FFNote") as demo:
             status = gr.Markdown()
             file = gr.File(label="最新匯出（修改後請重新匯出）", interactive=False)
 
-    book_outputs = [selected_runs, picks, folder, batch_folder, save_folder]
+    book_outputs = [selected_runs, picks, folder, batch_folder]
     demo.load(None, js=(Path(__file__).parent / "core/theme.js").read_text(encoding="utf8"))
     demo.load(None, js=(Path(__file__).parent / "core/rd.js").read_text(encoding="utf8"))
     demo.load(refresh_library, None, book_outputs)
     refresh_notes.click(refresh_library, None, book_outputs)
     series_tab.select(refresh_library, None, book_outputs, show_progress="hidden")
-    preview.change(lambda: "", None, saved_merge, show_progress="hidden")
     summary.change(lambda: "", None, saved_note, show_progress="hidden")
     add.click(save_bookmark, [folder, bookmark_title, summary, session], saved_note, **QUEUE)
+    confirmation = [merge_plan, choose_sources, confirm_sources]
+    storage = [unsaved_merge, saved_merge, retry_save]
     merge.click(
+        prepare_merge,
+        [selected_runs, picks, combined_title],
+        [*confirmation, source_order, save_folder],
+        **QUEUE,
+    )
+    cancel_sources.click(cancel_merge, None, confirmation, **QUEUE)
+    start_merge.click(
         merge_bookmarks,
         [
-            selected_runs,
-            picks,
-            combined_title,
+            merge_plan,
+            save_folder,
             address,
             checked,
             model,
@@ -993,10 +1057,10 @@ with FFBlocks(title="FFNote") as demo:
             cpu_only,
             *resource_inputs,
         ],
-        [combined_title, preview],
+        [*confirmation, preview, *storage],
         **QUEUE,
     )
-    keep.click(save_bookmark, [save_folder, combined_title, preview], saved_merge, **QUEUE)
+    retry_save.click(store_merge, unsaved_merge, storage, **QUEUE)
     expand.click(expand_list, list_url, lines)
     summarize.change(batch_options, summarize, [collect, combine])
     confirm_js = (Path(__file__).parent / "core/confirm.js").read_text(encoding="utf8")
