@@ -165,6 +165,11 @@ def routes(library, prompts):
             elif action == "copy":
                 for name, body in library.read(keys):
                     library.save(folder, name, body)
+            elif action == "retry-merge-save":
+                result_id = data["result_id"]
+                if not isinstance(result_id, str) or len(result_id) != 32:
+                    raise ValueError("無效的總筆記識別碼")
+                return {"id": library.save(folder, title, data["body"], result_id=result_id)}
             elif action == "save":
                 library.save(folder, title, data["body"])
             elif action in ("plan", "delete"):
@@ -232,7 +237,16 @@ def routes(library, prompts):
                         cpu_only=prefs.get("cpu_only", False),
                     )
                 progress(1, "排版總筆記")
-                return {"body": body, "html": reader(body)}
+                result = {"body": body, "html": reader(body)}
+                # Older pages without a confirmed destination still save manually.
+                if "folder" in data:
+                    progress(1, "儲存總筆記")
+                    result_id = secrets.token_hex(16)
+                    try:
+                        result["id"] = library.save(folder, title, body, result_id=result_id)
+                    except Exception as exc:  # noqa: BLE001 - preserve the generated preview
+                        result.update(result_id=result_id, save_error=str(exc))
+                return result
             else:
                 raise HTTPException(404)
             return library.catalog()

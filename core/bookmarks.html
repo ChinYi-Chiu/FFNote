@@ -542,9 +542,10 @@
       <div class="reader">
         <div class="row">
           <span class="grow truncate" id="title"></span
-          ><button id="save" hidden class="primary">收藏總筆記</button><button id="pdf">PDF ↓</button
+          ><button id="save" hidden class="primary">重試儲存</button><button id="pdf">PDF ↓</button
           ><button id="md">MD ↓</button><button id="more" class="flat" aria-label="目前筆記選單">⋯</button>
         </div>
+        <small id="mergeSaved" role="status" hidden style="padding:10px 22px;overflow-wrap:anywhere"></small>
         <div class="scroll" id="scroll"><article id="body"></article></div>
       </div>
     </main>
@@ -593,6 +594,7 @@
           <option value="asc">名稱升冪（自然排序）</option><option value="desc">名稱降冪（自然排序）</option>
         <option value="picked">依勾選順序</option><option disabled value="custom">自訂順序</option></select></label>
       <div id="orderList"></div>
+      <label>彙整後的筆記儲存位置<select id="orderFolder"></select></label>
       <p id="orderInfo"></p>
       <p id="reason" role="status"></p>
       <div class="row"><button id="orderCancel">取消</button>
@@ -838,6 +840,10 @@
         let rows = initial === "picked" ? [...selected].map(note) : sortedNotes(original.slice(), initial);
         let closed = false, draggingIndex = null;
         $("orderTitle").value = "主題總筆記";
+        $("orderFolder").replaceChildren(
+          ...tree().map(([f, depth]) => new Option("　".repeat(depth) + f, f)),
+        );
+        $("orderFolder").value = db.root;
         $("orderHeading").textContent = "確認彙整順序（" + rows.length + " 份）";
         $("orderSort").value = initial;
         $("orderInfo").textContent = "自動分析只傳送標題。按「開始彙整」才送出筆記內容。\n" +
@@ -923,7 +929,7 @@
           $("orderOk").onclick = () => {
             const name = $("orderTitle").value.trim();
             if (!name) return $("orderTitle").focus();
-            finish({ name, keys: rows.map(n => n.id) });
+            finish({ name, keys: rows.map(n => n.id), folder: $("orderFolder").value });
           };
         });
       }
@@ -1006,6 +1012,7 @@
       }
       async function read(id) {
         if (draft && !confirm("尚未收藏這份總筆記，確定切換？")) return;
+        $("mergeSaved").hidden = true;
         const seq = ++readId;
         draft = null;
         current = id;
@@ -1191,13 +1198,17 @@
         const stop = monitorMerge(job, keys.length);
         $("status").textContent = "正在整理筆記…";
         try {
-          const data = await api("merge", { job, keys, title: r.name, preferences });
+          const data = await api("merge", { job, keys, title: r.name, folder: r.folder, preferences });
           readId++;
-          current = null;
-          draft = { title: r.name, body: data.body };
-          render();
+          const result = { title: r.name, folder: r.folder, body: data.body, result_id: data.result_id };
           showNote(data.html);
-          toast("總筆記彙整完成");
+          if (data.id) savedResult(data.id, result);
+          else {
+            current = null;
+            draft = result;
+            render();
+            failedResult(data.save_error || "無法確認寫入結果");
+          }
         } finally {
           stop();
           busy = false;
@@ -1260,16 +1271,38 @@
           $("submitNote").disabled = $("cancelNote").disabled = false;
         }
       };
-      $("save").onclick = async () => {
-        const r = await ask("收藏總筆記", { name: draft.title, parent: folder || db.root });
-        if (!r) return;
-        const data = await api("save", { title: r.name, body: draft.body, folder: r.parent });
+      function mergeStatus(text) {
+        $("mergeSaved").textContent = text;
+        $("mergeSaved").hidden = false;
+        toast(text);
+      }
+      function savedResult(id, result) {
         draft = null;
-        folder = r.parent;
-        db = data;
+        current = id;
+        folder = result.folder;
+        if (!note(id)) db.notes.unshift({ id, folder, title: result.title, created: "" });
         selected.clear();
-        await read(db.notes[0].id);
-        toast("已收藏總筆記");
+        $("query").value = "";
+        render();
+        mergeStatus("已儲存至：" + folder);
+      }
+      function failedResult(error) {
+        const message = "彙整完成，但儲存失敗 · " + error + "。可下載或重試儲存。";
+        mergeStatus(message);
+        window.ffnoteError(message);
+      }
+      $("save").onclick = async () => {
+        const result = draft;
+        if (!result || busy) return;
+        $("save").disabled = true;
+        try {
+          const data = await api("retry-merge-save", result);
+          if (draft === result) savedResult(data.id, result);
+        } catch (error) {
+          if (draft === result) failedResult(error.message);
+        } finally {
+          $("save").disabled = false;
+        }
       };
       $("more").onclick = (e) => menu(e, noteMenu(note(current)));
       $("create").onclick = () => newFolder(folder || db.root);

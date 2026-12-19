@@ -158,6 +158,47 @@ class BookmarkPageTest(unittest.TestCase):
                 self.assertEqual(result.status_code, 400 if failed else 200)
                 self.assertIsNone(status("one"))
 
+    @patch("core.bookmarks.list_models", return_value=["demo"])
+    @patch("core.bookmarks.synthesize", return_value="總筆記\n\n## 分組重點\n完整內容")
+    def test_order_dialog_destination_and_retry(self, merge, models):
+        keys = [self.lib.save("同分類", title, "原文") for title in ("甲", "乙")]
+        with TestClient(FastAPI(routes=routes(self.lib, {}))) as client:
+            page = client.get("/bookmarks").text
+            client.headers["X-FFNote"] = re.search(r'<script nonce="([^"]+)"', page)[1]
+            self.assertIn('$("orderFolder").value = db.root', page)
+            data = {
+                "keys": keys,
+                "preferences": {"model": "demo"},
+                "folder": ROOT,
+                "title": "總筆記",
+            }
+            first = client.post("/bookmarks/merge", json=data).json()
+            data["folder"] = "同分類"
+            with patch.object(self.lib, "save", side_effect=OSError("磁碟已滿")):
+                failed = client.post("/bookmarks/merge", json=data).json()
+            self.assertNotIn("id", failed)
+            self.assertIn("磁碟已滿", failed["save_error"])
+            self.assertEqual(failed["body"], merge.return_value)
+            retry = {
+                "folder": data["folder"],
+                "title": data["title"],
+                "body": failed["body"],
+                "result_id": failed["result_id"],
+            }
+            for _ in range(2):
+                saved = client.post("/bookmarks/retry-merge-save", json=retry).json()
+                self.assertEqual(saved["id"], failed["result_id"])
+            self.assertEqual(merge.call_count, 2)
+        reopened = Library(self.root)
+        notes = {n["id"]: n["folder"] for n in reopened.catalog()["notes"]}
+        self.assertEqual(len(notes), 4)
+        self.assertEqual(notes[first["id"]], ROOT)
+        self.assertEqual(notes[saved["id"]], "同分類")
+        self.assertEqual(
+            reopened.read([first["id"], saved["id"]]), [("總筆記", merge.return_value)] * 2
+        )
+        self.assertEqual(reopened.read(keys), [("甲", "原文"), ("乙", "原文")])
+
     def test_companion_page(self):
         key = self.lib.save(None, "原稿", "## 重點\n\n<script>alert(1)</script>")
         with TestClient(FastAPI(routes=routes(self.lib, {}))) as client:
